@@ -1,10 +1,11 @@
 import json, socket, time
 
-def request(path, payload=None, method="POST", port=8080):
+def request(path, payload=None, method="POST", port=8080, headers=None):
     """Send one raw HTTP request to the proxy.
     Returns (milliseconds, status_line, headers_dict, body_text)."""
     body = json.dumps(payload) if payload is not None else ""
-    req = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n"
+    extra = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+    req = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extra}"
            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}")
     start = time.perf_counter()
     s = socket.create_connection(("127.0.0.1", port))
