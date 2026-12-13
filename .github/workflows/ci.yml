@@ -10,10 +10,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: Build
-        run: gcc -O2 -Wall -Wextra -pthread -o proxy main.c
+        run: gcc -O2 -Wall -Wextra -pthread -o proxy main.c -lssl -lcrypto
       - name: Run tests
-        run: python3 tests/test_proxy.py
+        run: |
+          python3 tests/test_proxy.py
+          python3 tests/test_claude.py
 
   docker:
     runs-on: ubuntu-latest
