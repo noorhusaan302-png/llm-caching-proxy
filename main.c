@@ -1,6 +1,6 @@
-// LLM Caching Proxy: a drop-in cache in front of Ollama (or any OpenAI-compatible server).
-// Point your app at this proxy instead of Ollama. Repeated requests are answered from
-// memory; everything else is passed through untouched.
+// LLM Caching Proxy: a drop-in cache in front of Ollama, any OpenAI-compatible server, or the
+// Claude API. Point your app at this proxy instead of the LLM server. Repeated requests are
+// answered from memory; everything else is passed through untouched.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,7 +13,12 @@
 #include <sys/types.h>
 #include <netinet/in.h>
 #include <netdb.h>
+#include <arpa/inet.h>
 #include <signal.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/x509v3.h>
 
 #define HEADER_MAX     16384             // max size of request headers
 #define BODY_MAX       (8 * 1024 * 1024) // max request body (8 MB)
@@ -22,14 +27,17 @@
 
 // ---------------- config (set with environment variables) ----------------
 static int  proxy_port = 8080;
+static char bind_addr[64] = "127.0.0.1"; // this computer only, unless PROXY_BIND says otherwise
 static char upstream_host[256] = "127.0.0.1";
 static char upstream_port[16]  = "11434";
 static int  cache_capacity = 100;
+static int  upstream_tls = 0;            // 1 when UPSTREAM starts with https://
+static SSL_CTX *tls_ctx = NULL;          // shared by all threads (OpenSSL allows this)
 
 // ---------------- LRU cache: doubly linked list + hash index ----------------
 // The list keeps recency order (head = newest). The hash table finds a key in O(1).
 typedef struct CacheNode {
-    char *key;              // "PATH\nBODY": same request = same key
+    char *key;              // path + credential hash + body: same request = same key
     char *response;         // the full raw HTTP response from upstream
     size_t response_len;
     uint64_t hash;
@@ -169,11 +177,35 @@ static int get_header(const char *headers, const char *name, char *dest, size_t 
     return 0;
 }
 
+// Does the request path equal `want`, ignoring a query string? (SDKs may add "?beta=true".)
+static int path_is(const char *path, const char *want) {
+    size_t n = strlen(want);
+    return strncmp(path, want, n) == 0 && (path[n] == '\0' || path[n] == '?');
+}
+
 // Only generation requests are worth caching. Everything else (model lists, pulls...) passes through.
 static int is_cacheable(const char *method, const char *path) {
     if (strcmp(method, "POST") != 0) return 0;
-    return strcmp(path, "/api/generate") == 0 || strcmp(path, "/api/chat") == 0 ||
-           strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/v1/completions") == 0;
+    return path_is(path, "/api/generate") || path_is(path, "/api/chat") ||
+           path_is(path, "/v1/chat/completions") || path_is(path, "/v1/completions") ||
+           path_is(path, "/v1/messages");                     // Claude API
+}
+
+// SHA-256 of the caller's credentials, as hex. It goes into the cache key so an answer paid for
+// by one API key is never served to another, without the key itself being stored in the cache.
+static void credential_hash(const char *api_key, const char *auth, char out[65]) {
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int md_len = 0;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    out[0] = '\0';
+    if (!ctx) return;
+    if (EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+        EVP_DigestUpdate(ctx, api_key, strlen(api_key) + 1) == 1 &&   // +1: keep the two fields apart
+        EVP_DigestUpdate(ctx, auth, strlen(auth)) == 1 &&
+        EVP_DigestFinal_ex(ctx, md, &md_len) == 1) {
+        for (unsigned int i = 0; i < md_len && i < 32; i++) sprintf(out + 2 * i, "%02x", md[i]);
+    }
+    EVP_MD_CTX_free(ctx);
 }
 
 // Does the last non-empty NDJSON line say "done": true? (Ollama's end-of-stream marker.)
@@ -225,7 +257,9 @@ static int dechunk(const char *p, size_t len, char **out, size_t *out_len) {
 
 // Only a response we can prove is finished may be cached. A 200 status line alone is not enough:
 // the upstream can send headers and then drop the connection halfway through the body.
-static int response_complete(const char *resp, size_t len) {
+// `clean_close` says whether the upstream closed the connection normally; it only matters when
+// the response has no framing of its own.
+static int response_complete(const char *resp, size_t len, int clean_close) {
     const char *hdr_end = NULL;
     for (size_t i = 0; i + 4 <= len; i++)
         if (memcmp(resp + i, "\r\n\r\n", 4) == 0) { hdr_end = resp + i; break; }
@@ -257,7 +291,7 @@ static int response_complete(const char *resp, size_t len) {
     } else {
         // No framing, the body just ends when the connection closes. A cut-off stream is caught by
         // the marker checks below; for plain JSON, at least require the document to be closed.
-        ok = body_len > 0;
+        ok = clean_close && body_len > 0;
         if (ok && !is_ndjson && !is_sse && strstr(ctype, "json")) {
             size_t e = body_len;
             while (e > 0 && (body[e - 1] == '\n' || body[e - 1] == '\r' || body[e - 1] == ' ')) e--;
@@ -266,12 +300,17 @@ static int response_complete(const char *resp, size_t len) {
     }
     // A stream also has to reach its own end marker, not just a closed socket.
     if (ok && is_ndjson) ok = ndjson_done(body, body_len);
-    if (ok && is_sse) ok = contains(body, body_len, "data: [DONE]");
+    // OpenAI-style streams end with "data: [DONE]", Claude streams with a message_stop event.
+    if (ok && is_sse) ok = contains(body, body_len, "data: [DONE]") ||
+                           contains(body, body_len, "\nevent: message_stop");
     free(decoded);
     return ok;
 }
 
-static int connect_upstream(void) {
+// ---------------- upstream connection (plain TCP, or TLS for https:// upstreams) ----------------
+typedef struct { int fd; SSL *ssl; } Conn;
+
+static int connect_tcp(void) {
     struct addrinfo hints = {0}, *res, *rp;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -285,6 +324,71 @@ static int connect_upstream(void) {
     }
     freeaddrinfo(res);
     return sock;
+}
+
+static void conn_close(Conn *c) {
+    if (c->ssl) { SSL_shutdown(c->ssl); SSL_free(c->ssl); c->ssl = NULL; }
+    if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+    ERR_clear_error();                 // don't leave this thread's error queue dirty
+}
+
+// Returns 0 on success. For TLS the handshake only succeeds if the certificate chains to a
+// trusted CA and was issued for upstream_host.
+static int conn_open(Conn *c) {
+    c->ssl = NULL;
+    c->fd = connect_tcp();
+    if (c->fd < 0) return -1;
+    if (!upstream_tls) return 0;
+
+    c->ssl = SSL_new(tls_ctx);
+    if (!c->ssl) { conn_close(c); return -1; }
+    // Check the name on the certificate. An IP address is matched against IP entries and gets no
+    // SNI (SNI is for hostnames only).
+    X509_VERIFY_PARAM *vp = SSL_get0_param(c->ssl);
+    int name_ok = X509_VERIFY_PARAM_set1_ip_asc(vp, upstream_host) == 1 ||
+                  (SSL_set1_host(c->ssl, upstream_host) == 1 &&
+                   SSL_set_tlsext_host_name(c->ssl, upstream_host) == 1);
+    ERR_clear_error();                 // SSL_get_error needs an empty error queue before I/O
+    if (!name_ok || SSL_set_fd(c->ssl, c->fd) != 1 || SSL_connect(c->ssl) != 1) {
+        long v = SSL_get_verify_result(c->ssl);
+        fprintf(stderr, "TLS connection to %s:%s failed: %s\n", upstream_host, upstream_port,
+                v != X509_V_OK ? X509_verify_cert_error_string(v) : "handshake error");
+        conn_close(c);
+        return -1;
+    }
+    return 0;
+}
+
+static int conn_write_all(Conn *c, const char *buf, size_t len) {
+    if (!c->ssl) return write_all(c->fd, buf, len);
+    while (len > 0) {
+        int n = SSL_write(c->ssl, buf, len > 16384 ? 16384 : (int)len);
+        if (n <= 0) return -1;
+        buf += n; len -= (size_t)n;
+    }
+    return 0;
+}
+
+// Returns bytes read, 0 when the upstream closed the connection cleanly, -1 on anything else
+// (including a TLS connection dropped without a proper close).
+static ssize_t conn_read(Conn *c, char *buf, size_t len) {
+    if (!c->ssl) return read(c->fd, buf, len);
+    int n = SSL_read(c->ssl, buf, (int)len);
+    if (n > 0) return n;
+    return SSL_get_error(c->ssl, n) == SSL_ERROR_ZERO_RETURN ? 0 : -1;
+}
+
+static void send_stats(int fd) {
+    pthread_mutex_lock(&cache.lock);
+    long hits = cache.hits, misses = cache.misses;
+    int entries = cache.size;
+    pthread_mutex_unlock(&cache.lock);
+    char json[160], out[320];
+    int jl = snprintf(json, sizeof(json), "{\"hits\": %ld, \"misses\": %ld, \"entries\": %d, \"capacity\": %d}",
+                      hits, misses, entries, cache_capacity);
+    int ol = snprintf(out, sizeof(out),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", jl, json);
+    write_all(fd, out, (size_t)ol);
 }
 
 // ---------------- request handling ----------------
@@ -308,6 +412,9 @@ static void handle_client(int client) {
         send_error(client, "400 Bad Request", "Malformed request line"); return;
     }
 
+    // The proxy's own counters, for benchmarks and monitoring. Never forwarded upstream.
+    if (strcmp(method, "GET") == 0 && path_is(path, "/proxy/stats")) { send_stats(client); return; }
+
     // 2. Read the whole body using Content-Length (the old version did a single 8 KB read).
     char cl[32] = "0";
     get_header(head, "Content-Length", cl, sizeof(cl));
@@ -327,14 +434,26 @@ static void handle_client(int client) {
     body[have] = '\0';
     if (have < (size_t)body_len) { free(body); send_error(client, "400 Bad Request", "Incomplete body"); return; }
 
-    // 3. Cache lookup. The key is the path plus the exact body, so the model, prompt,
-    //    messages and options all have to match. Different model = different entry.
+    // The headers we forward. The credentials are only ever hashed or passed on, never logged.
+    char ctype[128] = "application/json", auth[1024] = "", api_key[512] = "", aver[64] = "", abeta[512] = "";
+    get_header(head, "Content-Type", ctype, sizeof(ctype));
+    int has_auth  = get_header(head, "Authorization", auth, sizeof(auth));
+    int has_key   = get_header(head, "x-api-key", api_key, sizeof(api_key));
+    int has_aver  = get_header(head, "anthropic-version", aver, sizeof(aver));
+    int has_abeta = get_header(head, "anthropic-beta", abeta, sizeof(abeta));
+
+    // 3. Cache lookup. The key is the path, a hash of the caller's credentials, the API version
+    //    headers and the exact body. So the model, prompt, messages and options all have to
+    //    match, and two different API keys never share an entry.
     int cacheable = is_cacheable(method, path);
     char *key = NULL;
     if (cacheable) {
-        key = malloc(strlen(path) + 1 + (size_t)body_len + 1);
-        if (key) sprintf(key, "%s\n%s", path, body);
-        else cacheable = 0;
+        char cred[65];
+        credential_hash(api_key, auth, cred);
+        size_t key_cap = strlen(path) + strlen(cred) + strlen(aver) + strlen(abeta) + (size_t)body_len + 5;
+        key = malloc(key_cap);
+        if (key && cred[0]) snprintf(key, key_cap, "%s\n%s\n%s\n%s\n%s", path, cred, aver, abeta, body);
+        else { free(key); key = NULL; cacheable = 0; }
     }
 
     if (cacheable) {
@@ -342,10 +461,11 @@ static void handle_client(int client) {
         char *cached = cache_get(&cache, key, &cached_len);
         if (cached) {
             // Replay the exact upstream response, adding an X-Cache header after the status line.
+            // "Connection: close" tells keep-alive clients not to reuse this socket: we close it.
             char *eol = memchr(cached, '\n', cached_len);
             size_t first_line = eol ? (size_t)(eol - cached) + 1 : 0;
             write_all(client, cached, first_line);
-            write_all(client, "X-Cache: HIT\r\n", 14);
+            write_all(client, "X-Cache: HIT\r\nConnection: close\r\n", 33);
             write_all(client, cached + first_line, cached_len - first_line);
             printf("[HIT ] %s %s\n", method, path);
             free(cached); free(key); free(body);
@@ -355,21 +475,30 @@ static void handle_client(int client) {
 
     // 4. Miss (or not cacheable): forward to upstream. We rebuild the headers so the
     //    upstream closes the connection when done, which tells us the response is complete.
-    int up = connect_upstream();
-    if (up < 0) {
+    Conn up;
+    if (conn_open(&up) < 0) {
         send_error(client, "502 Bad Gateway", "Failed to reach the LLM server. Is it running?");
         free(key); free(body); return;
     }
-    char ctype[128] = "application/json", auth[1024] = "";
-    get_header(head, "Content-Type", ctype, sizeof(ctype));
-    int has_auth = get_header(head, "Authorization", auth, sizeof(auth));
-    char req_head[4096];
+    // Host leaves out the port when it is the scheme's default (api.anthropic.com, not :443).
+    char host_hdr[300];
+    if (strcmp(upstream_port, upstream_tls ? "443" : "80") == 0) snprintf(host_hdr, sizeof(host_hdr), "%s", upstream_host);
+    else snprintf(host_hdr, sizeof(host_hdr), "%s:%s", upstream_host, upstream_port);
+    char req_head[8192];
     int rh = snprintf(req_head, sizeof(req_head),
-        "%s %s HTTP/1.1\r\nHost: %s:%s\r\nContent-Type: %s\r\nContent-Length: %ld\r\n%s%s%sConnection: close\r\n\r\n",
-        method, path, upstream_host, upstream_port, ctype, body_len,
-        has_auth ? "Authorization: " : "", has_auth ? auth : "", has_auth ? "\r\n" : "");
-    if (write_all(up, req_head, (size_t)rh) < 0 || write_all(up, body, (size_t)body_len) < 0) {
-        close(up); send_error(client, "502 Bad Gateway", "Upstream write failed");
+        "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: %ld\r\n"
+        "%s%s%s%s%s%s%s%s%s%s%s%sConnection: close\r\n\r\n",
+        method, path, host_hdr, ctype, body_len,
+        has_auth  ? "Authorization: " : "",     has_auth  ? auth : "",    has_auth  ? "\r\n" : "",
+        has_key   ? "x-api-key: " : "",         has_key   ? api_key : "", has_key   ? "\r\n" : "",
+        has_aver  ? "anthropic-version: " : "", has_aver  ? aver : "",    has_aver  ? "\r\n" : "",
+        has_abeta ? "anthropic-beta: " : "",    has_abeta ? abeta : "",   has_abeta ? "\r\n" : "");
+    if (rh < 0 || (size_t)rh >= sizeof(req_head)) {   // would have been cut off: refuse, don't send half
+        conn_close(&up); send_error(client, "431 Request Header Fields Too Large", "Request headers too large");
+        free(key); free(body); return;
+    }
+    if (conn_write_all(&up, req_head, (size_t)rh) < 0 || conn_write_all(&up, body, (size_t)body_len) < 0) {
+        conn_close(&up); send_error(client, "502 Bad Gateway", "Upstream write failed");
         free(key); free(body); return;
     }
 
@@ -380,7 +509,7 @@ static void handle_client(int client) {
     int recording = cacheable, header_injected = 0, client_gone = 0;
     char chunk[16384];
     ssize_t n;
-    while ((n = read(up, chunk, sizeof(chunk))) > 0) {
+    while ((n = conn_read(&up, chunk, sizeof(chunk))) > 0) {
         if (recording) {
             if (rec_len + (size_t)n > RESPONSE_MAX) { recording = 0; free(record); record = NULL; }
             else {
@@ -393,13 +522,14 @@ static void handle_client(int client) {
                 if (recording) { memcpy(record + rec_len, chunk, (size_t)n); rec_len += (size_t)n; }
             }
         }
-        // Add "X-Cache: MISS" right after the status line on the first chunk.
+        // Add "X-Cache: MISS" (and "Connection: close") right after the status line on the first chunk.
         if (!header_injected) {
             char *eol = memchr(chunk, '\n', (size_t)n);
             if (eol) {
                 size_t first_line = (size_t)(eol - chunk) + 1;
                 write_all(client, chunk, first_line);
-                write_all(client, cacheable ? "X-Cache: MISS\r\n" : "X-Cache: BYPASS\r\n", cacheable ? 15 : 17);
+                const char *tag = cacheable ? "X-Cache: MISS\r\nConnection: close\r\n" : "X-Cache: BYPASS\r\nConnection: close\r\n";
+                write_all(client, tag, strlen(tag));
                 if (write_all(client, chunk + first_line, (size_t)n - first_line) < 0) { client_gone = 1; break; }
                 header_injected = 1;
                 continue;
@@ -407,8 +537,8 @@ static void handle_client(int client) {
         }
         if (write_all(client, chunk, (size_t)n) < 0) { client_gone = 1; break; }   // client went away
     }
-    int upstream_failed = (n < 0);    // read error from upstream: the response is not trustworthy
-    close(up);
+    int clean_close = (n == 0);       // otherwise only framing can prove the response is whole
+    conn_close(&up);
     if (!header_injected) {   // upstream accepted the connection but sent nothing back
         send_error(client, "502 Bad Gateway", "Empty response from the LLM server");
         free(record); free(key); free(body); return;
@@ -417,8 +547,8 @@ static void handle_client(int client) {
     // 6. Only cache complete, successful responses. Checking the 200 status is not enough: the
     //    upstream may send headers and then disconnect mid-body, so we also check the body really
     //    finished (Content-Length, the final chunk, or the stream's own end marker).
-    if (!client_gone && !upstream_failed && recording && record && rec_len > 12 &&
-        strncmp(record + 9, "200", 3) == 0 && response_complete(record, rec_len)) {
+    if (!client_gone && recording && record && rec_len > 12 &&
+        strncmp(record + 9, "200", 3) == 0 && response_complete(record, rec_len, clean_close)) {
         cache_put(&cache, key, record, rec_len);
         printf("[MISS] %s %s (cached %zu bytes)\n", method, path, rec_len);
     } else {
@@ -438,25 +568,45 @@ static void *client_thread(void *arg) {
 static void load_config(void) {
     const char *v;
     if ((v = getenv("PROXY_PORT"))) proxy_port = atoi(v);
+    if ((v = getenv("PROXY_BIND")) && *v) snprintf(bind_addr, sizeof(bind_addr), "%s", v);
     if ((v = getenv("CACHE_CAPACITY")) && atoi(v) > 0) cache_capacity = atoi(v);
-    // UPSTREAM can be "host:port", e.g. "127.0.0.1:11434" or "host.docker.internal:11434"
+    // UPSTREAM can be "host:port" (plain HTTP, e.g. "127.0.0.1:11434") or a URL with a scheme,
+    // e.g. "https://api.anthropic.com". https:// turns TLS on and defaults to port 443.
     if ((v = getenv("UPSTREAM"))) {
-        const char *colon = strrchr(v, ':');
-        if (colon) {
-            size_t hl = (size_t)(colon - v);
-            if (hl >= sizeof(upstream_host)) hl = sizeof(upstream_host) - 1;
-            memcpy(upstream_host, v, hl); upstream_host[hl] = '\0';
-            snprintf(upstream_port, sizeof(upstream_port), "%s", colon + 1);
-        } else {
-            snprintf(upstream_host, sizeof(upstream_host), "%s", v);
-        }
+        int had_scheme = 0;
+        if (strncmp(v, "https://", 8) == 0)     { upstream_tls = 1; v += 8; had_scheme = 1; }
+        else if (strncmp(v, "http://", 7) == 0) { v += 7; had_scheme = 1; }
+        if (had_scheme) snprintf(upstream_port, sizeof(upstream_port), "%s", upstream_tls ? "443" : "80");
+        size_t len = strcspn(v, "/");           // ignore a trailing slash or path
+        const char *colon = memchr(v, ':', len);
+        size_t hl = colon ? (size_t)(colon - v) : len;
+        if (hl >= sizeof(upstream_host)) hl = sizeof(upstream_host) - 1;
+        memcpy(upstream_host, v, hl); upstream_host[hl] = '\0';
+        if (colon) snprintf(upstream_port, sizeof(upstream_port), "%.*s", (int)(len - hl - 1), colon + 1);
     }
+}
+
+// Certificates are always verified. The trusted CAs are the system's (OpenSSL also honours
+// SSL_CERT_FILE / SSL_CERT_DIR); UPSTREAM_CA_FILE adds one more PEM file, e.g. a company CA.
+static int tls_init(void) {
+    tls_ctx = SSL_CTX_new(TLS_client_method());
+    if (!tls_ctx) return -1;
+    SSL_CTX_set_verify(tls_ctx, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_min_proto_version(tls_ctx, TLS1_2_VERSION);
+    if (SSL_CTX_set_default_verify_paths(tls_ctx) != 1) return -1;
+    const char *ca = getenv("UPSTREAM_CA_FILE");
+    if (ca && *ca && SSL_CTX_load_verify_locations(tls_ctx, ca, NULL) != 1) {
+        fprintf(stderr, "Could not load UPSTREAM_CA_FILE %s\n", ca);
+        return -1;
+    }
+    return 0;
 }
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);           // don't crash if a client disconnects early
     setvbuf(stdout, NULL, _IOLBF, 0);   // log lines show up immediately (useful in Docker)
     load_config();
+    if (upstream_tls && tls_init() < 0) { fprintf(stderr, "TLS setup failed\n"); return 1; }
     memset(&cache, 0, sizeof(cache));
     cache.capacity = cache_capacity;
     pthread_mutex_init(&cache.lock, NULL);
@@ -468,13 +618,17 @@ int main(void) {
 
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    // Clients talk to the proxy over plain HTTP, API keys included, so by default only this
+    // computer can connect. PROXY_BIND=0.0.0.0 opens it to the network (Docker needs that).
+    if (inet_pton(AF_INET, bind_addr, &addr.sin_addr) != 1) {
+        fprintf(stderr, "PROXY_BIND is not an IPv4 address: %s\n", bind_addr); return 1;
+    }
     addr.sin_port = htons((uint16_t)proxy_port);
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { perror("bind"); return 1; }
     if (listen(server_fd, 128) < 0) { perror("listen"); return 1; }
 
-    printf("LLM caching proxy on :%d -> upstream %s:%s (cache capacity %d)\n",
-           proxy_port, upstream_host, upstream_port, cache_capacity);
+    printf("LLM caching proxy on :%d -> upstream %s%s:%s (cache capacity %d)\n",
+           proxy_port, upstream_tls ? "https://" : "", upstream_host, upstream_port, cache_capacity);
 
     while (1) {
         int client = accept(server_fd, NULL, NULL);
