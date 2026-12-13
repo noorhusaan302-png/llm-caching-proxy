@@ -117,24 +117,64 @@ client = anthropic.Anthropic(base_url="http://localhost:8080")
 
 ### Claude API results
 
-Measured on 2026-12-12 against the real API with `python3 tests/benchmark_claude.py`: model `claude-haiku-5-5`, non-streaming, `max_tokens` 60. The workload is 200 requests drawn from 50 developer questions with a Zipf-like skew (weight 1/k^1.1, seed 42), which came to 41 distinct prompts, sent once straight to the API and once through the proxy. Token counts are the `usage` values returned by the API.
+Measured on 2026-12-12 against the real API (`api.anthropic.com`) with `tests/benchmark_claude_heavy.py`. About 53,000 requests in total, 8,698 of which reached the API.
 
-| Metric | Direct to API | Through the proxy |
-| :--- | :--- | :--- |
-| Cache hit rate | n/a | 79.5% (159 hits, 41 misses) |
-| Latency p50 / p95, cache miss | 570 ms / 670 ms | 621 ms / 728 ms |
-| Latency p50 / p95, cache hit | n/a | 0.2 ms / 0.5 ms |
-| Total time waiting on responses | 116.2 s | 25.8 s |
-| Input / output tokens billed | 8,557 / 11,982 | 1,752 / 2,456 |
-| Cost | $0.006847 | $0.001403 (79.5% less) |
+**Workload.** A pool of 500 distinct developer questions (`tests/prompt_pool.py`): concepts from operating systems, concurrency, databases, networking, programming languages and engineering practice, coding tasks in 8 languages, error messages and "X vs Y" comparisons. Every request carries the same system prompt (about 400 tokens; about 535 input tokens per request in all). Requests are drawn from the pool with a Zipf-like skew: question k is picked with weight 1/k^s, seed 42, so the same command always sends the same sequence. `max_tokens` is 600, and 8% of Haiku answers (41 of 500) stopped there; the rest ended on their own. Both the proxy and the direct baseline open a new connection for every request. Token counts are the `usage` values returned by the API.
 
-Price used: $0.10 per million input tokens and $0.50 per million output tokens for `claude-haiku-5-5`, from https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-12. This is one run; both sides open a new connection for every request.
+Prices: `claude-haiku-5-5` $0.10 / $0.50 and `claude-sonnet-5-5` $2 / $10 per million input / output tokens, from https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-12.
 
-How much the cache saves depends on how often your prompts repeat. The benchmark's repeat pattern is made up (a few questions asked often, most asked rarely), so quote the hit rate next to any saving.
+**Cost and waiting time.** `claude-haiku-5-5`, non-streaming, 5,000 requests per run, one client, cache big enough for every question.
+
+| Skew s | Distinct questions sent | Hit rate | Cost without cache | Cost through proxy | Saved | Total wait without / with cache |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 0.8 | 487 | 90.3% | $1.120 | $0.110 | 90.2% | 2.7 h / 15.9 min |
+| 1.1 | 439 | 91.2% | $1.104 | $0.099 | 91.0% | 2.6 h / 14.3 min |
+| 1.4 | 307 | 93.9% | $1.062 | $0.069 | 93.5% | 2.5 h / 9.9 min |
+
+"Without cache" was not measured by sending all 5,000 requests straight to the API. Instead every question in the pool was sent straight to the API once, and the cost and time of that request were multiplied by the number of times the question appears in the workload. "Through proxy" is what the API actually billed during the proxied run. With 5,000 requests over 500 questions, a cache that holds every question can't drop below a 90% hit rate, so the skew barely moves it; the cache size table below shows lower hit rates.
+
+**Latency.** Skew 1.1 run, measured by the client from connect to the last byte.
+
+| | p50 | p95 | p99 |
+| :--- | :--- | :--- | :--- |
+| Cache hit (4,561 requests) | 0.1 ms | 0.3 ms | 0.4 ms |
+| Cache miss through the proxy (439) | 1,904 ms | 2,969 ms | 3,374 ms |
+| Straight to the API (500) | 1,924 ms | 2,942 ms | 3,416 ms |
+
+**Added latency on a miss.** 250 new questions straight to the API and 250 through the proxy, alternating which goes first, `max_tokens` 20, every one a miss. Median 429.0 ms direct and 428.4 ms through the proxy: a difference of -0.6 ms, 95% bootstrap confidence interval -8.9 ms to +9.1 ms. Any overhead the proxy adds is smaller than the API's own variation at this sample size.
+
+**Cache size.** Skew 1.1, 5,000 requests, 439 distinct questions, with the cache limited by `CACHE_CAPACITY`. Each run's hit rate equals an LRU simulation of the same request sequence exactly.
+
+| `CACHE_CAPACITY` | Hit rate | Cost through proxy | Saved |
+| :--- | :--- | :--- | :--- |
+| 50 | 62.4% | $0.421 | 61.9% |
+| 100 | 73.9% | $0.291 | 73.6% |
+| 200 | 83.9% | $0.179 | 83.7% |
+| 1000 (holds all) | 91.2% | $0.099 | 91.0% |
+
+**Concurrent clients.** Same skew 1.1 workload, fresh cache, then the same 5,000 requests again with the cache warm.
+
+| Clients | Throughput, cold cache | Hit rate | Hit p50 / p99 | Miss p50 / p99 | Rate-limit (429) replies, retried | Errors | Throughput, warm cache |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | 5.8 req/s | 91.2% | 0.1 / 0.4 ms | 1,904 / 3,374 ms | 0 | 0 | not run |
+| 16 | 82.9 req/s | 90.3% | 0.1 / 0.4 ms | 1,912 / 3,434 ms | 0 | 0 | 4,483 req/s |
+| 64 | 78.3 req/s | 89.6% | 0.1 / 0.5 ms | 1,877 / 3,427 ms | 653 | 0 | 4,539 req/s |
+
+At 64 clients the account's API rate limit, not the proxy, set the pace: 653 requests got a 429 and were retried after a wait, so 64 clients were no faster than 16. Warm-cache throughput was limited by the Python test client on a 2-core machine, not by the proxy. The hit rate is a little lower with many clients because the proxy does not merge identical requests that are in flight at the same time: with 16 clients there were 486 upstream calls for 439 questions (47 duplicates), with 64 clients 522 (83 duplicates). Sending the same new question from N clients at the same instant gave 16 upstream calls for N = 16 (3 of 3 trials); for N = 64 all 64 reached the API, 21 to 25 of them were answered and billed, and the rest were refused with a 429 and then answered from the cache when retried.
+
+**Streaming.** 600 streamed requests (`"stream": true`), skew 1.1, 174 distinct questions, 71.0% hit rate. All 426 hits were byte-for-byte the same as the recorded stream (the whole HTTP response, apart from the `X-Cache` line). Time to the first byte: 349 ms p50 / 473 ms p95 on a miss, 0.2 ms / 0.3 ms on a hit. A hit replays the whole stream at once, not at the model's pace.
+
+**A pricier model.** `claude-sonnet-5-5`, 1,000 requests, skew 1.1, 245 distinct questions: 75.5% hit rate, $1.62 billed instead of $6.80 (76.2% less; here "without cache" is each cached answer's own `usage` times the number of times it was served). Miss p50 4,816 ms through the proxy, 4,611 ms straight to the API (100 requests). Sonnet's answers were longer: 68% of them stopped at `max_tokens` 600.
+
+**Memory.** Peak resident memory of the proxy (`VmHWM`): 7.5 MB idle, 10.7 MB with 487 cached Haiku responses (about 3 KB each, plus the key, which contains the full request body), 19.4 MB during the 64-client run.
+
+How much the cache saves depends on how often your prompts repeat. The repeat pattern here is made up (a Zipf-like skew over a fixed pool of questions), so quote the hit rate next to any saving.
 
 ```bash
 export ANTHROPIC_API_KEY=...                # read from the environment, never printed or saved
-python3 tests/benchmark_claude.py           # real API; refuses to run if it could cost more than $2
+python3 tests/benchmark_claude.py           # quick check: 200 requests, refuses to run if it could cost more than $2
+python3 tests/benchmark_claude_heavy.py workload --skew 1.1 --max-tokens 600 --out results   # one run of the tables above
+python3 tests/benchmark_claude_heavy.py --help                                                # all experiments
 python3 tests/benchmark_claude.py --mock    # fake API, no key: only checks that the script works
 ```
 
@@ -197,6 +237,7 @@ They cover hits and misses, byte-identical replay, streaming, the Ollama, OpenAI
 - **One new upstream connection per miss.** Connections aren't reused, so a miss to an HTTPS API pays for a TLS handshake each time. Outbound HTTP proxies (`HTTPS_PROXY`) aren't supported.
 - **Size limits.** Request bodies up to 8 MB; responses up to 32 MB are cached, larger ones just pass through.
 - **A client that disconnects mid-stream** gets no cache entry for that request.
+- **No merging of identical in-flight requests.** If the same request arrives again while the first is still waiting on the API, both go to the API and both are billed. Only the first finished answer is kept.
 
 ## Project structure
 
@@ -211,6 +252,8 @@ llm-caching-proxy/
 │   ├── test_proxy.py         # Integration tests (Ollama, OpenAI)
 │   ├── test_claude.py        # Integration tests (Claude API, HTTPS)
 │   ├── benchmark.py          # Latency and throughput benchmark
-│   └── benchmark_claude.py   # Cost and latency benchmark against the Claude API
+│   ├── benchmark_claude.py   # Quick cost and latency benchmark against the Claude API
+│   ├── benchmark_claude_heavy.py  # Larger Claude API experiments (cost, cache size, concurrency, streaming)
+│   └── prompt_pool.py        # The 500 developer questions used by the heavy benchmark
 └── README.md
 ```
