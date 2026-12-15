@@ -18,6 +18,7 @@ jobs:
         run: |
           python3 tests/test_proxy.py
           python3 tests/test_claude.py
+          python3 tests/test_coalesce.py
 
   docker:
     runs-on: ubuntu-latest
