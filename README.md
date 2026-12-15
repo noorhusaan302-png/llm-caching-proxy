@@ -162,6 +162,8 @@ Prices: `claude-haiku-5-5` $0.10 / $0.50 and `claude-sonnet-5-5` $2 / $10 per mi
 
 At 64 clients the account's API rate limit, not the proxy, set the pace: 653 requests got a 429 and were retried after a wait, so 64 clients were no faster than 16. Warm-cache throughput was limited by the Python test client on a 2-core machine, not by the proxy. The hit rate is a little lower with many clients because the proxy does not merge identical requests that are in flight at the same time: with 16 clients there were 486 upstream calls for 439 questions (47 duplicates), with 64 clients 522 (83 duplicates). Sending the same new question from N clients at the same instant gave 16 upstream calls for N = 16 (3 of 3 trials); for N = 64 all 64 reached the API, 21 to 25 of them were answered and billed, and the rest were refused with a 429 and then answered from the cache when retried.
 
+The duplicate upstream calls in this section were measured before the proxy merged identical requests in flight; see [Identical requests in flight](#identical-requests-in-flight) for what it does now.
+
 **Streaming.** 600 streamed requests (`"stream": true`), skew 1.1, 174 distinct questions, 71.0% hit rate. All 426 hits were byte-for-byte the same as the recorded stream (the whole HTTP response, apart from the `X-Cache` line). Time to the first byte: 349 ms p50 / 473 ms p95 on a miss, 0.2 ms / 0.3 ms on a hit. A hit replays the whole stream at once, not at the model's pace.
 
 **A pricier model.** `claude-sonnet-5-5`, 1,000 requests, skew 1.1, 245 distinct questions: 75.5% hit rate, $1.62 billed instead of $6.80 (76.2% less; here "without cache" is each cached answer's own `usage` times the number of times it was served). Miss p50 4,816 ms through the proxy, 4,611 ms straight to the API (100 requests). Sonnet's answers were longer: 68% of them stopped at `max_tokens` 600.
@@ -185,13 +187,59 @@ python3 tests/benchmark_claude.py --mock    # fake API, no key: only checks that
 | `POST /api/generate`, `/api/chat` (Ollama) | Cached |
 | `POST /v1/chat/completions`, `/v1/completions` (OpenAI-compatible) | Cached |
 | `POST /v1/messages` (Claude API) | Cached |
-| `GET /proxy/stats` | Answered by the proxy: `{"hits": 3, "misses": 1, "entries": 1, "capacity": 100}` |
+| `GET /proxy/stats` | Answered by the proxy, see the counters below |
 | Everything else (`/api/tags`, `/api/pull`, ...) | Passed through, never cached |
 
 - **Cache key:** the path, a hash of the credentials (`x-api-key` and `Authorization`), the `anthropic-version` and `anthropic-beta` headers, and the exact request body. The model, prompt, messages and options all have to match, so the same prompt sent to two models gets two entries.
 - **Streaming works.** A streamed response is forwarded live as it arrives, recorded, and replayed on the next identical request.
 - **Only successful responses are cached.** Errors always go back to the model.
 - Every response has an `X-Cache` header: `HIT`, `MISS` or `BYPASS`.
+
+`GET /proxy/stats` returns the proxy's counters as JSON:
+
+```json
+{"hits": 3, "misses": 1, "entries": 1, "capacity": 100, "coalesced": 0, "in_flight": 0, "waiting": 0}
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `hits` | Requests answered straight from the cache |
+| `misses` | Cacheable requests sent upstream |
+| `coalesced` | Requests that waited for an identical request already on its way upstream and were answered from its response |
+| `entries`, `capacity` | Responses in the cache now, and the most it keeps |
+| `in_flight` | Upstream calls that other requests can currently wait on (0 when idle) |
+| `waiting` | Requests waiting on one of those right now |
+
+## Identical requests in flight
+
+A cache alone doesn't help when the same new request arrives several times at once: the first one hasn't finished, so nothing is cached yet, and every copy goes to the model and is billed. The proxy merges them. The first request makes the upstream call; identical requests that arrive while it is running wait, and are then answered from its response. "Identical" means the same cache key, so different bodies or different API keys are never merged.
+
+N identical requests for a new question sent at the same moment, with merging off and on (same binary, `COALESCE=0` vs the default):
+
+| Identical requests | Merging | Upstream calls | Billed tokens | Wall time | Latency p50 / p99 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 16 | off | 16 | 7,520 to 7,696 | 1.91 s | 1,908 / 1,921 ms |
+| 16 | on | 1 | 478 to 483 | 1.90 s | 1,902 / 1,904 ms |
+| 64 | off | 64 | 30,336 to 30,656 | 1.99 s | 1,925 / 1,986 ms |
+| 64 | on | 1 | 475 to 477 | 1.92 s | 1,911 / 1,923 ms |
+
+**These numbers are from a fake API, not the real one.** The upstream was `tests/mock_anthropic.py` answering after a fixed 1.9 s (close to the median miss measured against the real API above), on a 2-core machine, 3 trials per row, all replies 200 and byte-identical within a trial when merging is on. "Billed tokens" are the `usage` values of the answers the fake API produced, per trial. The fake API has no rate limit, so with merging off all 64 calls are answered; the real API refused most of them with a 429. Reproduce with `python3 tests/benchmark_coalesce.py`.
+
+The same Zipf workload as in the Claude API results (5,000 requests, skew 1.1, 439 distinct questions), again against the fake API with a 1.9 s delay (`tests/benchmark_claude_heavy.py workload --mock --mock-delay 1.9`):
+
+| Clients | Upstream calls, merging off | Upstream calls, merging on | Requests answered by waiting |
+| :--- | :--- | :--- | :--- |
+| 16 | 479 (40 duplicates) | 439 (0 duplicates) | 40 |
+| 64 | 604 (165 duplicates) | 439 (0 duplicates) | 181 |
+
+How it behaves:
+
+- **A request that waited gets `X-Cache: HIT`.** Its reply is byte for byte what a cache hit would be. `/proxy/stats` counts it under `coalesced`, not `hits`.
+- **Streaming is not shared live.** A waiting request gets the whole recorded stream at once when the first request's stream has finished, so its time to the first byte is the first request's total time. Sending the stream to every waiting client as it arrives is future work.
+- **Only complete, successful responses are shared.** If the first request fails (an error status, a cut-off body, a response too large to cache), the waiting requests start over: one of them makes the upstream call and the rest wait for that one, so a failing upstream gets one call at a time instead of all of them at once. A request waits behind at most two others; after that it makes its own call, so every client gets an answer of its own and N requests never cause more than N upstream calls.
+- **Waiting is bounded.** A request waits at most `COALESCE_TIMEOUT_MS` (default 2 minutes) for the request ahead of it. Then one waiting request makes a new upstream call and the others wait for that one.
+- **Clients that leave.** If the first request's client disconnects while others are waiting, the proxy keeps reading the upstream response for them. A waiting client whose connection is reset stops waiting within a quarter of a second; one that closes normally is only noticed when its answer is written.
+- `COALESCE=0` turns all of this off.
 
 ## Configuration
 
@@ -204,6 +252,8 @@ Set with environment variables:
 | `UPSTREAM` | `127.0.0.1:11434` | Your LLM server, as `host:port` (plain HTTP) or `https://host[:port]` (TLS, port 443 by default) |
 | `CACHE_CAPACITY` | `100` | Number of responses kept; the least recently used is evicted |
 | `UPSTREAM_CA_FILE` | not set | Extra CA certificates (PEM file) to trust for an `https://` upstream, on top of the system's |
+| `COALESCE` | `1` | `0` stops identical requests in flight from being merged: each one goes upstream |
+| `COALESCE_TIMEOUT_MS` | `120000` | Longest a request waits for an identical request ahead of it before a new upstream call is made |
 
 ```bash
 UPSTREAM=127.0.0.1:1234 CACHE_CAPACITY=1000 ./proxy   # e.g. LM Studio on port 1234
@@ -213,6 +263,7 @@ UPSTREAM=127.0.0.1:1234 CACHE_CAPACITY=1000 ./proxy   # e.g. LM Studio on port 1
 
 - **Thread per connection.** Each client gets its own POSIX thread, so one slow model call doesn't block anyone else.
 - **LRU cache.** A doubly linked list keeps entries in order of use, and a hash table finds an entry in O(1). One mutex protects both.
+- **In-flight table.** A second hash table, with its own mutex, holds one entry per request that is on its way upstream right now. The first request for a key creates the entry and makes the call; identical requests sleep on the entry's condition variable. The entry is reference-counted, so it outlives whichever side finishes first, and the first request always wakes the others on its way out, whether it succeeded or not. Neither mutex is held during network I/O.
 - **Raw sockets.** HTTP is parsed by hand on POSIX stream sockets. The only dependency beyond libc is OpenSSL, for TLS to `https://` upstreams and for hashing API keys.
 
 ## Tests
@@ -223,10 +274,11 @@ The tests run against a fake Ollama server (`tests/mock_ollama.py`) and a fake C
 gcc -O2 -pthread -o proxy main.c -lssl -lcrypto
 python3 tests/test_proxy.py        # 18 integration tests (Ollama and OpenAI endpoints)
 python3 tests/test_claude.py       # 18 integration tests (Claude API, HTTPS upstream)
+python3 tests/test_coalesce.py     # 21 concurrency tests (identical requests in flight)
 python3 tests/benchmark.py --mock  # latency and throughput
 ```
 
-They cover hits and misses, byte-identical replay, streaming, the Ollama, OpenAI and Claude endpoints, pass-through, errors, LRU eviction, 20 parallel misses, and 1,000 requests from 50 clients. The Claude tests also check that the API headers are forwarded, that two API keys never share a cache entry, that the key never appears in the log, and that an HTTPS upstream with an untrusted certificate, or a certificate for a different name, is refused. Both suites also pass under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
+They cover hits and misses, byte-identical replay, streaming, the Ollama, OpenAI and Claude endpoints, pass-through, errors, LRU eviction, 20 parallel misses, and 1,000 requests from 50 clients. The Claude tests also check that the API headers are forwarded, that two API keys never share a cache entry, that the key never appears in the log, and that an HTTPS upstream with an untrusted certificate, or a certificate for a different name, is refused. The coalescing tests send 16 and 64 identical requests at once (JSON and streaming, Ollama and Claude endpoints) and check for exactly one upstream call and identical replies; check that different bodies and different API keys are never merged; make the first request fail (a 500, a cut-off body, a stall past the timeout) and check that the others recover within a fixed number of upstream calls; disconnect clients while they wait; and finish with a random stress test (24 clients, a few keys at a time, an upstream that fails at random; `STRESS_SECONDS` sets its length). All three suites also pass under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer with no reports.
 
 ## Limitations
 
@@ -236,8 +288,9 @@ They cover hits and misses, byte-identical replay, streaming, the Ollama, OpenAI
 - **The proxy itself listens on plain HTTP.** The upstream can be HTTPS, but your app talks to the proxy without TLS, so keep the two on the same machine or a trusted network.
 - **One new upstream connection per miss.** Connections aren't reused, so a miss to an HTTPS API pays for a TLS handshake each time. Outbound HTTP proxies (`HTTPS_PROXY`) aren't supported.
 - **Size limits.** Request bodies up to 8 MB; responses up to 32 MB are cached, larger ones just pass through.
-- **A client that disconnects mid-stream** gets no cache entry for that request.
-- **No merging of identical in-flight requests.** If the same request arrives again while the first is still waiting on the API, both go to the API and both are billed. Only the first finished answer is kept.
+- **A client that disconnects mid-stream** gets no cache entry for that request, unless identical requests were waiting on it.
+- **Merged requests don't stream live.** A request that waited for an identical one gets the whole response at once (see [Identical requests in flight](#identical-requests-in-flight)).
+- **No upstream timeout.** If the upstream stops sending without closing the connection, that request waits for as long as its client does. Requests waiting behind it give up after `COALESCE_TIMEOUT_MS`.
 
 ## Project structure
 
@@ -251,7 +304,9 @@ llm-caching-proxy/
 │   ├── client.py             # Tiny raw-socket HTTP client used by the tests
 │   ├── test_proxy.py         # Integration tests (Ollama, OpenAI)
 │   ├── test_claude.py        # Integration tests (Claude API, HTTPS)
+│   ├── test_coalesce.py      # Concurrency tests (identical requests in flight)
 │   ├── benchmark.py          # Latency and throughput benchmark
+│   ├── benchmark_coalesce.py # Identical simultaneous requests, merging off vs on (fake API)
 │   ├── benchmark_claude.py   # Quick cost and latency benchmark against the Claude API
 │   ├── benchmark_claude_heavy.py  # Larger Claude API experiments (cost, cache size, concurrency, streaming)
 │   └── prompt_pool.py        # The 500 developer questions used by the heavy benchmark

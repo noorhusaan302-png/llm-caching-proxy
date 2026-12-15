@@ -15,6 +15,9 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <signal.h>
+#include <errno.h>
+#include <poll.h>
+#include <time.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -24,6 +27,9 @@
 #define BODY_MAX       (8 * 1024 * 1024) // max request body (8 MB)
 #define RESPONSE_MAX   (32 * 1024 * 1024)// max upstream response we will cache (32 MB)
 #define BUCKETS        4096              // hash table size for O(1) cache lookups
+#define FLIGHT_BUCKETS 256               // hash table size for the requests currently in flight
+#define MAX_FOLLOWS    2                 // a request waits behind at most this many other requests
+#define WAIT_SLICE_MS  250               // how often a waiting request checks its own client
 
 // ---------------- config (set with environment variables) ----------------
 static int  proxy_port = 8080;
@@ -33,6 +39,8 @@ static char upstream_port[16]  = "11434";
 static int  cache_capacity = 100;
 static int  upstream_tls = 0;            // 1 when UPSTREAM starts with https://
 static SSL_CTX *tls_ctx = NULL;          // shared by all threads (OpenSSL allows this)
+static int  coalesce = 1;                // COALESCE=0 turns merging of identical in-flight requests off
+static long coalesce_timeout_ms = 120000;// longest a request waits behind one identical request
 
 // ---------------- LRU cache: doubly linked list + hash index ----------------
 // The list keeps recency order (head = newest). The hash table finds a key in O(1).
@@ -88,6 +96,8 @@ static void bucket_remove(LRUCache *c, CacheNode *target) {
 }
 
 // Returns a malloc'd copy of the cached response (caller frees), or NULL on a miss.
+// A hit is counted here. A miss is counted by the caller (cache_count_miss) at the moment the
+// request is really sent upstream, so "misses" is the number of cacheable upstream calls.
 static char *cache_get(LRUCache *c, const char *key, size_t *len_out) {
     uint64_t h = fnv1a(key);
     pthread_mutex_lock(&c->lock);
@@ -97,13 +107,16 @@ static char *cache_get(LRUCache *c, const char *key, size_t *len_out) {
         list_unlink(c, n);            // move to front = most recently used
         list_push_front(c, n);
         copy = malloc(n->response_len);
-        if (copy) { memcpy(copy, n->response, n->response_len); *len_out = n->response_len; }
-        c->hits++;
-    } else {
-        c->misses++;
+        if (copy) { memcpy(copy, n->response, n->response_len); *len_out = n->response_len; c->hits++; }
     }
     pthread_mutex_unlock(&c->lock);
     return copy;
+}
+
+static void cache_count_miss(LRUCache *c) {
+    pthread_mutex_lock(&c->lock);
+    c->misses++;
+    pthread_mutex_unlock(&c->lock);
 }
 
 static void cache_put(LRUCache *c, const char *key, const char *resp, size_t len) {
@@ -378,20 +391,208 @@ static ssize_t conn_read(Conn *c, char *buf, size_t len) {
     return SSL_get_error(c->ssl, n) == SSL_ERROR_ZERO_RETURN ? 0 : -1;
 }
 
+// ---------------- identical requests in flight ("single flight") ----------------
+// Without this, N identical requests that arrive while the first is still waiting on the model
+// all miss the cache and all go upstream (and are all billed). With it, the first one becomes
+// the leader and makes the upstream call; the others wait as followers and are answered from
+// the leader's recorded response. A follower's reply is byte for byte a cache hit ("X-Cache: HIT").
+//
+// One Flight exists per key that is being fetched right now. Rules:
+//  - refs counts the leader plus every follower still looking at the Flight. It is freed when
+//    refs reaches 0, so a follower can keep reading `response` after the leader has gone.
+//  - `done` and `response` are written once, by the leader, under flights.lock. After that the
+//    response is never changed, so followers send it to their clients without holding the lock.
+//  - The leader calls flight_finish exactly once, whatever happened (see "done:" in
+//    handle_client). response == NULL means "no cacheable answer": the followers wake up and
+//    start over, so one of them becomes the next leader and the rest wait for that one. A failing
+//    upstream is therefore hit by one request at a time, not by all N. After MAX_FOLLOWS waits a
+//    request stops waiting and goes upstream by itself, which bounds how long it can be delayed.
+//  - A follower waits at most coalesce_timeout_ms for one leader. On a timeout it takes the stuck
+//    Flight out of the table (the leader still finishes it normally) and starts over.
+//  - Lock order: flights.lock, then cache.lock (flight_join looks in the cache while holding
+//    flights.lock). cache.lock is never held while taking flights.lock, and neither lock is held
+//    during network I/O.
+typedef struct Flight {
+    char *key;
+    uint64_t hash;
+    int refs;               // leader + followers holding this Flight
+    int done;               // the leader has finished, successfully or not
+    int in_table;           // still findable by new requests
+    char *response;         // the complete upstream response, or NULL if there is nothing to share
+    size_t response_len;
+    pthread_cond_t cond;    // followers sleep here until `done`
+    struct Flight *next;    // hash chain
+} Flight;
+
+static struct {
+    pthread_mutex_t lock;
+    Flight *buckets[FLIGHT_BUCKETS];
+    int live;               // Flights that exist right now (0 when the proxy is idle)
+    int waiting;            // followers asleep right now
+    long coalesced;         // requests answered from another request's upstream call
+    pthread_condattr_t cond_attr;   // makes the timed waits use the monotonic clock
+} flights;
+
+enum { FLIGHT_LEAD, FLIGHT_SERVED, FLIGHT_GONE, FLIGHT_SOLO };
+
+static long long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+// Caller holds flights.lock.
+static void flight_unlink(Flight *f) {
+    if (!f->in_table) return;
+    Flight **pp = &flights.buckets[f->hash % FLIGHT_BUCKETS];
+    while (*pp && *pp != f) pp = &(*pp)->next;
+    if (*pp) *pp = f->next;
+    f->in_table = 0;
+}
+
+// Caller holds flights.lock. Drops one reference and frees the Flight with the last one.
+static void flight_unref(Flight *f) {
+    if (--f->refs > 0) return;
+    flight_unlink(f);
+    pthread_cond_destroy(&f->cond);
+    free(f->key); free(f->response); free(f);
+    flights.live--;
+}
+
+// The leader is finished. `response` (may be NULL) now belongs to the Flight.
+static void flight_finish(Flight *f, char *response, size_t len) {
+    pthread_mutex_lock(&flights.lock);
+    f->response = response;
+    f->response_len = len;
+    f->done = 1;
+    flight_unlink(f);                  // new requests find the answer in the cache instead
+    pthread_cond_broadcast(&f->cond);
+    flight_unref(f);
+    pthread_mutex_unlock(&flights.lock);
+}
+
+// Is anyone waiting for this leader's response?
+static int flight_has_followers(Flight *f) {
+    pthread_mutex_lock(&flights.lock);
+    int n = f->refs - 1;
+    pthread_mutex_unlock(&flights.lock);
+    return n > 0;
+}
+
+// Has the client's socket failed (reset or fully closed)? A client that only closed its sending
+// side still counts as present: it may be waiting to read the answer.
+static int client_gone(int fd) {
+    struct pollfd p = { .fd = fd, .events = 0, .revents = 0 };
+    return poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL));
+}
+
+static void send_cached(int client, const char *resp, size_t len);
+
+// Called for a cacheable request that missed the cache. Returns
+//   FLIGHT_SERVED  the client has been answered: nothing left to do
+//   FLIGHT_GONE    the client went away while it was waiting: nothing left to do
+//   FLIGHT_LEAD    *lead is a new Flight; the caller makes the upstream call and must call
+//                  flight_finish(*lead, ...) exactly once
+//   FLIGHT_SOLO    make the upstream call without telling anyone (no Flight)
+static int flight_join(int client, const char *key, Flight **lead) {
+    uint64_t h = fnv1a(key);
+    for (int follows = 0; ; follows++) {
+        pthread_mutex_lock(&flights.lock);
+        // Look in the cache again, this time under flights.lock. A leader stores its answer in
+        // the cache before it removes its Flight, so from here either the answer is in the
+        // cache or the Flight is still in the table. There is no moment where both are missing.
+        size_t len = 0;
+        char *cached = cache_get(&cache, key, &len);
+        if (cached) {
+            pthread_mutex_unlock(&flights.lock);
+            send_cached(client, cached, len);
+            free(cached);
+            return FLIGHT_SERVED;
+        }
+        Flight *f = flights.buckets[h % FLIGHT_BUCKETS];
+        while (f && !(f->hash == h && strcmp(f->key, key) == 0)) f = f->next;
+
+        if (!f) {                          // nobody is fetching this: become the leader
+            f = calloc(1, sizeof(Flight));
+            if (f && !(f->key = strdup(key))) { free(f); f = NULL; }
+            if (f && pthread_cond_init(&f->cond, &flights.cond_attr) != 0) { free(f->key); free(f); f = NULL; }
+            if (f) {
+                f->hash = h;
+                f->refs = 1;
+                f->in_table = 1;
+                f->next = flights.buckets[h % FLIGHT_BUCKETS];
+                flights.buckets[h % FLIGHT_BUCKETS] = f;
+                flights.live++;
+            }
+            pthread_mutex_unlock(&flights.lock);
+            *lead = f;
+            return f ? FLIGHT_LEAD : FLIGHT_SOLO;
+        }
+        if (follows >= MAX_FOLLOWS) {      // waited behind enough leaders already
+            pthread_mutex_unlock(&flights.lock);
+            return FLIGHT_SOLO;
+        }
+
+        // Follow: sleep until the leader is done, the wait times out, or our own client is gone.
+        f->refs++;
+        flights.waiting++;
+        long long deadline = now_ms() + coalesce_timeout_ms;
+        int gone = 0, timed_out = 0;
+        while (!f->done && !gone && !timed_out) {
+            long long now = now_ms(), until = deadline;
+            if (now >= deadline) { timed_out = 1; break; }
+            if (until > now + WAIT_SLICE_MS) until = now + WAIT_SLICE_MS;
+            struct timespec ts = { .tv_sec = (time_t)(until / 1000), .tv_nsec = (long)(until % 1000) * 1000000L };
+            if (pthread_cond_timedwait(&f->cond, &flights.lock, &ts) == ETIMEDOUT && !f->done)
+                gone = client_gone(client);
+        }
+        flights.waiting--;
+        const char *resp = f->done ? f->response : NULL;
+        size_t resp_len = f->response_len;
+        if (resp) flights.coalesced++;
+        else if (timed_out) flight_unlink(f);      // stuck leader: let a new one be chosen
+        pthread_mutex_unlock(&flights.lock);
+
+        if (resp) send_cached(client, resp, resp_len);   // our reference keeps resp alive
+        pthread_mutex_lock(&flights.lock);
+        flight_unref(f);
+        pthread_mutex_unlock(&flights.lock);
+        if (resp) return FLIGHT_SERVED;
+        if (gone) return FLIGHT_GONE;
+        // The leader had nothing to share (error, cut-off body, ...) or we timed out: start over.
+    }
+}
+
 static void send_stats(int fd) {
     pthread_mutex_lock(&cache.lock);
     long hits = cache.hits, misses = cache.misses;
     int entries = cache.size;
     pthread_mutex_unlock(&cache.lock);
-    char json[160], out[320];
-    int jl = snprintf(json, sizeof(json), "{\"hits\": %ld, \"misses\": %ld, \"entries\": %d, \"capacity\": %d}",
-                      hits, misses, entries, cache_capacity);
+    pthread_mutex_lock(&flights.lock);
+    long coalesced = flights.coalesced;
+    int in_flight = flights.live, waiting = flights.waiting;
+    pthread_mutex_unlock(&flights.lock);
+    char json[320], out[480];
+    int jl = snprintf(json, sizeof(json),
+        "{\"hits\": %ld, \"misses\": %ld, \"entries\": %d, \"capacity\": %d, "
+        "\"coalesced\": %ld, \"in_flight\": %d, \"waiting\": %d}",
+        hits, misses, entries, cache_capacity, coalesced, in_flight, waiting);
     int ol = snprintf(out, sizeof(out),
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", jl, json);
     write_all(fd, out, (size_t)ol);
 }
 
 // ---------------- request handling ----------------
+// Replays a recorded upstream response, adding an X-Cache header after the status line.
+// "Connection: close" tells keep-alive clients not to reuse this socket: we close it.
+static void send_cached(int client, const char *resp, size_t len) {
+    const char *eol = memchr(resp, '\n', len);
+    size_t first_line = eol ? (size_t)(eol - resp) + 1 : 0;
+    if (write_all(client, resp, first_line) < 0) return;
+    if (write_all(client, "X-Cache: HIT\r\nConnection: close\r\n", 33) < 0) return;
+    write_all(client, resp + first_line, len - first_line);
+}
+
 static void handle_client(int client) {
     // 1. Read until the end of the headers.
     char head[HEADER_MAX + 1];
@@ -456,29 +657,37 @@ static void handle_client(int client) {
         else { free(key); key = NULL; cacheable = 0; }
     }
 
+    Flight *flight = NULL;            // set when this request leads: others may be waiting on us
+    char *record = NULL;              // the upstream response, recorded while it is forwarded
+    size_t rec_len = 0, rec_cap = 0;
+    int cached_ok = 0;                // the record is complete and went into the cache
     if (cacheable) {
         size_t cached_len = 0;
         char *cached = cache_get(&cache, key, &cached_len);
         if (cached) {
-            // Replay the exact upstream response, adding an X-Cache header after the status line.
-            // "Connection: close" tells keep-alive clients not to reuse this socket: we close it.
-            char *eol = memchr(cached, '\n', cached_len);
-            size_t first_line = eol ? (size_t)(eol - cached) + 1 : 0;
-            write_all(client, cached, first_line);
-            write_all(client, "X-Cache: HIT\r\nConnection: close\r\n", 33);
-            write_all(client, cached + first_line, cached_len - first_line);
+            send_cached(client, cached, cached_len);
             printf("[HIT ] %s %s\n", method, path);
             free(cached); free(key); free(body);
             return;
         }
+        // If an identical request is already on its way upstream, wait for its answer instead
+        // of sending (and paying for) the same request again.
+        int role = coalesce ? flight_join(client, key, &flight) : FLIGHT_SOLO;
+        if (role == FLIGHT_SERVED || role == FLIGHT_GONE) {
+            if (role == FLIGHT_SERVED) printf("[HIT ] %s %s (shared with an identical request)\n", method, path);
+            free(key); free(body);
+            return;
+        }
+        cache_count_miss(&cache);
     }
 
     // 4. Miss (or not cacheable): forward to upstream. We rebuild the headers so the
     //    upstream closes the connection when done, which tells us the response is complete.
+    //    From here every path leaves through "done:", so a leader always wakes its followers.
     Conn up;
     if (conn_open(&up) < 0) {
         send_error(client, "502 Bad Gateway", "Failed to reach the LLM server. Is it running?");
-        free(key); free(body); return;
+        goto done;
     }
     // Host leaves out the port when it is the scheme's default (api.anthropic.com, not :443).
     char host_hdr[300];
@@ -495,18 +704,16 @@ static void handle_client(int client) {
         has_abeta ? "anthropic-beta: " : "",    has_abeta ? abeta : "",   has_abeta ? "\r\n" : "");
     if (rh < 0 || (size_t)rh >= sizeof(req_head)) {   // would have been cut off: refuse, don't send half
         conn_close(&up); send_error(client, "431 Request Header Fields Too Large", "Request headers too large");
-        free(key); free(body); return;
+        goto done;
     }
     if (conn_write_all(&up, req_head, (size_t)rh) < 0 || conn_write_all(&up, body, (size_t)body_len) < 0) {
         conn_close(&up); send_error(client, "502 Bad Gateway", "Upstream write failed");
-        free(key); free(body); return;
+        goto done;
     }
 
     // 5. Stream the response to the client as it arrives (so streaming still feels live)
     //    while also recording it, so it can be cached once it's complete.
-    char *record = NULL;
-    size_t rec_len = 0, rec_cap = 0;
-    int recording = cacheable, header_injected = 0, client_gone = 0;
+    int recording = cacheable, header_injected = 0, client_left = 0, stopped_early = 0;
     char chunk[16384];
     ssize_t n;
     while ((n = conn_read(&up, chunk, sizeof(chunk))) > 0) {
@@ -523,38 +730,52 @@ static void handle_client(int client) {
             }
         }
         // Add "X-Cache: MISS" (and "Connection: close") right after the status line on the first chunk.
-        if (!header_injected) {
-            char *eol = memchr(chunk, '\n', (size_t)n);
-            if (eol) {
-                size_t first_line = (size_t)(eol - chunk) + 1;
-                write_all(client, chunk, first_line);
-                const char *tag = cacheable ? "X-Cache: MISS\r\nConnection: close\r\n" : "X-Cache: BYPASS\r\nConnection: close\r\n";
-                write_all(client, tag, strlen(tag));
-                if (write_all(client, chunk + first_line, (size_t)n - first_line) < 0) { client_gone = 1; break; }
-                header_injected = 1;
-                continue;
-            }
+        char *eol = header_injected ? NULL : memchr(chunk, '\n', (size_t)n);
+        if (client_left) {
+            // nothing to send: we are only still reading for the followers (see below)
+        } else if (eol) {
+            size_t first_line = (size_t)(eol - chunk) + 1;
+            const char *tag = cacheable ? "X-Cache: MISS\r\nConnection: close\r\n" : "X-Cache: BYPASS\r\nConnection: close\r\n";
+            header_injected = 1;
+            if (write_all(client, chunk, first_line) < 0 || write_all(client, tag, strlen(tag)) < 0 ||
+                write_all(client, chunk + first_line, (size_t)n - first_line) < 0) client_left = 1;
+        } else if (write_all(client, chunk, (size_t)n) < 0) {
+            client_left = 1;                                   // client went away
         }
-        if (write_all(client, chunk, (size_t)n) < 0) { client_gone = 1; break; }   // client went away
+        // Our client is gone. Normally that ends the upstream call. But if identical requests
+        // are waiting on this one, keep reading (and recording) so they still get their answer.
+        if (client_left && !(flight && flight_has_followers(flight))) { stopped_early = 1; break; }
     }
     int clean_close = (n == 0);       // otherwise only framing can prove the response is whole
     conn_close(&up);
-    if (!header_injected) {   // upstream accepted the connection but sent nothing back
+    if (!header_injected && !client_left) {   // upstream accepted the connection but sent nothing back
         send_error(client, "502 Bad Gateway", "Empty response from the LLM server");
-        free(record); free(key); free(body); return;
+        goto done;
     }
 
     // 6. Only cache complete, successful responses. Checking the 200 status is not enough: the
     //    upstream may send headers and then disconnect mid-body, so we also check the body really
     //    finished (Content-Length, the final chunk, or the stream's own end marker).
-    if (!client_gone && recording && record && rec_len > 12 &&
+    if (!stopped_early && recording && record && rec_len > 12 &&
         strncmp(record + 9, "200", 3) == 0 && response_complete(record, rec_len, clean_close)) {
         cache_put(&cache, key, record, rec_len);
+        cached_ok = 1;
         printf("[MISS] %s %s (cached %zu bytes)\n", method, path, rec_len);
     } else {
         printf("[PASS] %s %s\n", method, path);
     }
-    free(record); free(key); free(body);
+
+done:
+    // 7. The single way out after a miss. A leader hands its record to the followers (it goes
+    //    into the cache first, above, so requests arriving from now on find it there), or tells
+    //    them there is nothing to share so they can try for themselves.
+    if (flight) {
+        if (!cached_ok) { free(record); record = NULL; }
+        flight_finish(flight, record, rec_len);    // the Flight owns the record now
+    } else {
+        free(record);
+    }
+    free(key); free(body);
 }
 
 static void *client_thread(void *arg) {
@@ -570,6 +791,8 @@ static void load_config(void) {
     if ((v = getenv("PROXY_PORT"))) proxy_port = atoi(v);
     if ((v = getenv("PROXY_BIND")) && *v) snprintf(bind_addr, sizeof(bind_addr), "%s", v);
     if ((v = getenv("CACHE_CAPACITY")) && atoi(v) > 0) cache_capacity = atoi(v);
+    if ((v = getenv("COALESCE")) && *v) coalesce = atoi(v) != 0;
+    if ((v = getenv("COALESCE_TIMEOUT_MS")) && atol(v) > 0) coalesce_timeout_ms = atol(v);
     // UPSTREAM can be "host:port" (plain HTTP, e.g. "127.0.0.1:11434") or a URL with a scheme,
     // e.g. "https://api.anthropic.com". https:// turns TLS on and defaults to port 443.
     if ((v = getenv("UPSTREAM"))) {
@@ -610,6 +833,10 @@ int main(void) {
     memset(&cache, 0, sizeof(cache));
     cache.capacity = cache_capacity;
     pthread_mutex_init(&cache.lock, NULL);
+    memset(&flights, 0, sizeof(flights));
+    pthread_mutex_init(&flights.lock, NULL);
+    pthread_condattr_init(&flights.cond_attr);
+    pthread_condattr_setclock(&flights.cond_attr, CLOCK_MONOTONIC);
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) { perror("socket"); return 1; }
