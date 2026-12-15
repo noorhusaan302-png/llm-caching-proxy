@@ -6,6 +6,10 @@ class MockOllama:
     def __init__(self, delay=0.5, port=11434):
         self.delay = delay
         self.calls = 0
+        self.calls_by_prompt = {}      # prompt -> number of calls, for the coalescing tests
+        self.lock = threading.Lock()   # handler threads count calls at the same time
+        self.gate = threading.Event()  # tests can clear() this to hold every answer back
+        self.gate.set()
         mock = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -26,10 +30,13 @@ class MockOllama:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
-                mock.calls += 1
-                time.sleep(mock.delay)  # pretend the model is thinking
                 model = body.get("model", "mock")
                 prompt = body.get("prompt", "")
+                with mock.lock:
+                    mock.calls += 1
+                    mock.calls_by_prompt[prompt] = mock.calls_by_prompt.get(prompt, 0) + 1
+                time.sleep(mock.delay)  # pretend the model is thinking
+                mock.gate.wait(60)
                 if self.path == "/api/generate" and prompt.startswith("__"):
                     return self._broken(prompt, model)
                 if self.path == "/api/generate":

@@ -1,7 +1,7 @@
 """A fake Claude API (POST /v1/messages) for testing. It answers in the same shape as the real
 Messages API, including the SSE event sequence for streaming, so the proxy can be tested without
 an API key. Pass certfile/keyfile to serve HTTPS."""
-import http.server, json, ssl, threading, time
+import http.server, json, random, ssl, threading, time
 
 class MockAnthropic:
     def __init__(self, delay=0.2, port=18434, certfile=None, keyfile=None):
@@ -9,6 +9,13 @@ class MockAnthropic:
         self.calls = 0
         self.last_headers = {}     # headers of the most recent POST, lower-cased
         self.lock = threading.Lock()
+        # For the coalescing tests and benchmark: calls per prompt, the tokens of every answer
+        # produced ("billed"), a gate that holds answers back, and how long a stall lasts.
+        self.calls_by_prompt = {}
+        self.billed_input_tokens = self.billed_output_tokens = 0
+        self.gate = threading.Event()
+        self.gate.set()
+        self.stall = 3.0
         mock = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -46,18 +53,47 @@ class MockAnthropic:
                 if not self.headers.get("anthropic-version"):
                     return self._error(400, "invalid_request_error", "anthropic-version header is required")
                 body = json.loads(raw or b"{}")
-                time.sleep(mock.delay)  # pretend the model is thinking
                 model = body.get("model", "claude-mock")
                 content = body.get("messages", [{}])[-1].get("content", "")
                 prompt = content if isinstance(content, str) else json.dumps(content)
-                if prompt == "__overloaded__":
+                with mock.lock:
+                    seen = mock.calls_by_prompt.get(prompt, 0) + 1   # 1 on the first call for this prompt
+                    mock.calls_by_prompt[prompt] = seen
+                time.sleep(mock.delay)  # pretend the model is thinking
+                mock.gate.wait(60)
+                if prompt == "__overloaded__" or prompt.startswith("__always_500__"):
                     return self._error(529, "overloaded_error", "Overloaded")
+                # "Flaky" prompts go wrong on their first call only, then answer normally.
+                if prompt.startswith("__flaky_500__") and seen == 1:
+                    return self._error(500, "api_error", "Internal server error")
+                if prompt.startswith("__flaky_stall__") and seen == 1:
+                    time.sleep(mock.stall)
+                cut = prompt.startswith("__flaky_cut__") and seen == 1
+                if prompt.startswith("__chaos__"):       # stress test: fail at random
+                    roll = random.random()
+                    time.sleep(random.random() * 0.03)
+                    if roll < 0.15:
+                        return self._error(500, "api_error", "Internal server error")
+                    cut = roll < 0.30
+                    if roll > 0.97:
+                        time.sleep(mock.stall)
                 answer = f"[{model}] reply to {prompt}"
                 # Rough token counts (about 4 characters per token), enough for cost arithmetic.
                 usage = {"input_tokens": max(1, len(raw) // 4), "output_tokens": max(1, len(answer) // 4)}
+                if cut and not body.get("stream"):       # promises more bytes than it sends
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "4000")
+                    self.end_headers()
+                    self.wfile.write(b'{"id": "msg_cut", "type": "message", "content": [{"type": "text", "text": "half an ans')
+                    self.close_connection = True
+                    return
+                with mock.lock:
+                    mock.billed_input_tokens += usage["input_tokens"]
+                    mock.billed_output_tokens += usage["output_tokens"]
                 msg_id = f"msg_mock_{n:06d}"    # different on every call, so a replay is detectable
                 if body.get("stream"):
-                    return self._stream(prompt, model, answer, usage, msg_id)
+                    return self._stream("__cut_stream__" if cut else prompt, model, answer, usage, msg_id)
                 self._json(200, {"id": msg_id, "type": "message", "role": "assistant", "model": model,
                                  "content": [{"type": "text", "text": answer}],
                                  "stop_reason": "end_turn", "stop_sequence": None, "usage": usage})
