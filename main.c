@@ -234,7 +234,8 @@ static void handle_client(int client) {
 
     // 3. Cache lookup. The key is the path plus the exact body, so the model, prompt,
     //    messages and options all have to match. Different model = different entry.
-    int cacheable = is_cacheable(method, path);
+    char request_auth[1024];
+    int cacheable = is_cacheable(method, path) && !get_header(head, "Authorization", request_auth, sizeof(request_auth));
     char *key = NULL;
     if (cacheable) {
         key = malloc(strlen(path) + 1 + (size_t)body_len + 1);

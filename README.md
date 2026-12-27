@@ -65,6 +65,7 @@ client = OpenAI(base_url="http://localhost:8080/v1", api_key="ollama")
 | Everything else (`/api/tags`, `/api/pull`, ...) | Passed through, never cached |
 
 - **Cache key:** the path plus the exact request body. The model, prompt, messages and options all have to match, so the same prompt sent to two models gets two entries.
+- Requests with an Authorization header bypass the shared cache and are forwarded to the upstream server.
 - **Streaming works.** A streamed response is forwarded live as it arrives, recorded, and replayed on the next identical request.
 - **Only successful responses are cached.** Errors always go back to the model.
 - Every response has an `X-Cache` header: `HIT`, `MISS` or `BYPASS`.

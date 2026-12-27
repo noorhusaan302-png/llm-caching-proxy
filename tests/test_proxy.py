@@ -123,5 +123,19 @@ class ProxyTests(unittest.TestCase):
         finally:
             type(self).ollama = MockOllama(delay=DELAY)
 
+    def test_authorized_requests_bypass_the_shared_cache(self):
+        import socket
+        body = b'{"model":"llama3","prompt":"authorization test","stream":false}'
+        for token in ("first", "second"):
+            with socket.create_connection(("127.0.0.1", 8080), timeout=5) as conn:
+                header = (f"POST /api/generate HTTP/1.1\r\nHost: localhost\r\n"
+                          f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: {len(body)}\r\n\r\n").encode()
+                conn.sendall(header + body)
+                response = b""
+                while chunk := conn.recv(65536):
+                    response += chunk
+            self.assertIn(b"X-Cache: BYPASS\r\n", response)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
