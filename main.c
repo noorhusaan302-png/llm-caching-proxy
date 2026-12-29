@@ -17,6 +17,8 @@
 #include <signal.h>
 #include <errno.h>
 #include <poll.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <time.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -32,6 +34,7 @@
 #define WAIT_SLICE_MS  250               // how often a waiting request checks its own client
 
 // ---------------- config (set with environment variables) ----------------
+static int io_timeout_seconds = 120;
 static int  proxy_port = 8080;
 static char bind_addr[64] = "127.0.0.1"; // this computer only, unless PROXY_BIND says otherwise
 static char upstream_host[256] = "127.0.0.1";
@@ -320,23 +323,47 @@ static int response_complete(const char *resp, size_t len, int clean_close) {
     return ok;
 }
 
+// Wait for I/O using an absolute monotonic deadline.
+static double deadline_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return ts.tv_sec + ts.tv_nsec / 1000000000.0;
+}
+static int wait_io(int fd, short events, double deadline) {
+    for (;;) {
+        double left = deadline - deadline_now();
+        if (left <= 0) { errno = ETIMEDOUT; return -1; }
+        int ms = left > INT_MAX / 1000.0 ? INT_MAX : (int)(left * 1000.0) + 1;
+        struct pollfd p = {.fd = fd, .events = events};
+        int rc = poll(&p, 1, ms);
+        if (rc > 0) return 0;
+        if (rc == 0) { errno = ETIMEDOUT; return -1; }
+        if (errno != EINTR) return -1;
+    }
+}
 // ---------------- upstream connection (plain TCP, or TLS for https:// upstreams) ----------------
 typedef struct { int fd; SSL *ssl; } Conn;
 
 static int connect_tcp(void) {
     struct addrinfo hints = {0}, *res, *rp;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(upstream_host, upstream_port, &hints, &res) != 0) return -1;
     int sock = -1;
+    double deadline = deadline_now() + io_timeout_seconds;
     for (rp = res; rp; rp = rp->ai_next) {
         sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (sock < 0) continue;
-        if (connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        int flags = fcntl(sock, F_GETFL, 0);
+        if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) { close(sock); sock = -1; continue; }
+        int rc = connect(sock, rp->ai_addr, rp->ai_addrlen);
+        if (rc == 0) break;
+        if (errno == EINPROGRESS && wait_io(sock, POLLOUT, deadline) == 0) {
+            int err = 0; socklen_t len = sizeof(err);
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) break;
+        }
         close(sock); sock = -1;
     }
-    freeaddrinfo(res);
-    return sock;
+    freeaddrinfo(res); return sock;
 }
 
 static void conn_close(Conn *c) {
@@ -362,7 +389,18 @@ static int conn_open(Conn *c) {
                   (SSL_set1_host(c->ssl, upstream_host) == 1 &&
                    SSL_set_tlsext_host_name(c->ssl, upstream_host) == 1);
     ERR_clear_error();                 // SSL_get_error needs an empty error queue before I/O
-    if (!name_ok || SSL_set_fd(c->ssl, c->fd) != 1 || SSL_connect(c->ssl) != 1) {
+    int connected = 0;
+    double deadline = deadline_now() + io_timeout_seconds;
+    if (name_ok && SSL_set_fd(c->ssl, c->fd) == 1) {
+        for (;;) {
+            int rc = SSL_connect(c->ssl);
+            if (rc == 1) { connected = 1; break; }
+            int err = SSL_get_error(c->ssl, rc);
+            if ((err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) ||
+                wait_io(c->fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline) < 0) break;
+        }
+    }
+    if (!connected) {
         long v = SSL_get_verify_result(c->ssl);
         fprintf(stderr, "TLS connection to %s:%s failed: %s\n", upstream_host, upstream_port,
                 v != X509_V_OK ? X509_verify_cert_error_string(v) : "handshake error");
@@ -373,22 +411,40 @@ static int conn_open(Conn *c) {
 }
 
 static int conn_write_all(Conn *c, const char *buf, size_t len) {
-    if (!c->ssl) return write_all(c->fd, buf, len);
+    double deadline = deadline_now() + io_timeout_seconds;
     while (len > 0) {
+        if (!c->ssl) {
+            ssize_t n = write(c->fd, buf, len);
+            if (n > 0) { buf += n; len -= (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_io(c->fd, POLLOUT, deadline) == 0) continue;
+            return -1;
+        }
         int n = SSL_write(c->ssl, buf, len > 16384 ? 16384 : (int)len);
-        if (n <= 0) return -1;
-        buf += n; len -= (size_t)n;
+        if (n > 0) { buf += n; len -= (size_t)n; continue; }
+        int err = SSL_get_error(c->ssl, n);
+        if ((err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) ||
+            wait_io(c->fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline) < 0) return -1;
     }
     return 0;
 }
-
-// Returns bytes read, 0 when the upstream closed the connection cleanly, -1 on anything else
-// (including a TLS connection dropped without a proper close).
 static ssize_t conn_read(Conn *c, char *buf, size_t len) {
-    if (!c->ssl) return read(c->fd, buf, len);
-    int n = SSL_read(c->ssl, buf, (int)len);
-    if (n > 0) return n;
-    return SSL_get_error(c->ssl, n) == SSL_ERROR_ZERO_RETURN ? 0 : -1;
+    double deadline = deadline_now() + io_timeout_seconds;
+    for (;;) {
+        if (!c->ssl) {
+            ssize_t n = read(c->fd, buf, len);
+            if (n >= 0) return n;
+            if (errno == EINTR) continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && wait_io(c->fd, POLLIN, deadline) == 0) continue;
+            return -1;
+        }
+        int n = SSL_read(c->ssl, buf, (int)len);
+        if (n > 0) return n;
+        int err = SSL_get_error(c->ssl, n);
+        if (err == SSL_ERROR_ZERO_RETURN) return 0;
+        if ((err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) ||
+            wait_io(c->fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline) < 0) return -1;
+    }
 }
 
 // ---------------- identical requests in flight ("single flight") ----------------
@@ -788,6 +844,11 @@ static void *client_thread(void *arg) {
 
 static void load_config(void) {
     const char *v;
+    if ((v = getenv("IO_TIMEOUT_SECONDS"))) {
+        char *end; long n = strtol(v, &end, 10);
+        if (*v == '\0' || *end || n < 1 || n > 3600) { fprintf(stderr, "invalid IO_TIMEOUT_SECONDS\n"); exit(2); }
+        io_timeout_seconds = (int)n;
+    }
     if ((v = getenv("PROXY_PORT"))) proxy_port = atoi(v);
     if ((v = getenv("PROXY_BIND")) && *v) snprintf(bind_addr, sizeof(bind_addr), "%s", v);
     if ((v = getenv("CACHE_CAPACITY")) && atoi(v) > 0) cache_capacity = atoi(v);
