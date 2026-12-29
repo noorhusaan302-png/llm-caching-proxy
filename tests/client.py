@@ -1,18 +1,27 @@
 import json, socket, time
 
-def request(path, payload=None, method="POST", port=8080):
+def request(path, payload=None, method="POST", port=8080, timeout=15, tenant_key=None):
     """Send one raw HTTP request to the proxy.
     Returns (milliseconds, status_line, headers_dict, body_text)."""
     body = json.dumps(payload) if payload is not None else ""
-    req = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n"
+    tenant_header = f"X-Proxy-Tenant-Key: {tenant_key}\r\n" if tenant_key else ""
+    req = (f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n{tenant_header}"
            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}")
     start = time.perf_counter()
-    s = socket.create_connection(("127.0.0.1", port))
-    s.sendall(req.encode())
-    data = b""
-    while chunk := s.recv(65536):
-        data += chunk
-    s.close()
+    data = bytearray()
+    stage = "connect"
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+            stage = "send"
+            s.sendall(req.encode())
+            stage = "receive"
+            while chunk := s.recv(65536):
+                data.extend(chunk)
+    except OSError as exc:
+        exc.request_stage = stage
+        exc.response_bytes = len(data)
+        exc.complete_503 = data.startswith(b"HTTP/1.1 503 ") and b"\r\n\r\n" in data
+        raise
     ms = (time.perf_counter() - start) * 1000
     head, _, text = data.decode().partition("\r\n\r\n")
     lines = head.split("\r\n")

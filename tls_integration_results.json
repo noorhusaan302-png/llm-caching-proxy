@@ -1,0 +1,23 @@
+{
+ "tenant_miss_then_hit": "PASS",
+ "tenant_isolation": "PASS",
+ "missing_key_401": "PASS",
+ "invalid_key_401": "PASS",
+ "untrusted_ca_rejected": "PASS",
+ "hostname_mismatch_rejected": "PASS",
+ "rate_limit_applies": "PASS",
+ "rate_limit_counts": {
+  "200": 61,
+  "503": 59
+ },
+ "upstream_down_502": "PASS",
+ "cached_entry_served_while_upstream_down": "PASS",
+ "upstream_recovery": "PASS",
+ "non_root": "PASS",
+ "read_only_rootfs": "PASS",
+ "proxy_port_not_published": "PASS",
+ "graceful_stop_exit_0": "PASS",
+ "restart_recovery_with_empty_cache": "PASS",
+ "keys_and_prompts_absent_from_logs": "PASS",
+ "structured_events_present": "PASS"
+}

@@ -1,0 +1,4 @@
+.git
+proxy
+__pycache__
+*.pyc

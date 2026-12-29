@@ -1,0 +1,6 @@
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+RUN apk upgrade --no-cache && apk add --no-cache "nginx=~1.30.9" \
+    && adduser -D -H -u 10001 tlsproxy
+COPY nginx.main.conf /etc/nginx/nginx.conf
+USER 10001:10001
+ENTRYPOINT ["nginx", "-g", "daemon off;"]

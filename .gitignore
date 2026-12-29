@@ -1,0 +1,8 @@
+/proxy
+__pycache__/
+*.pyc
+.env
+.env.*
+.DS_Store
+# Local per-run captures and temporary benchmark output remain on this machine.
+/tls-reuse-*/

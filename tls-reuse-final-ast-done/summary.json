@@ -1,0 +1,435 @@
+{
+  "timestamp": "2026-12-29T06:46:51.545+00:00",
+  "duration_per_run": 10.0,
+  "baseline_runs": 20,
+  "stress_runs": 5,
+  "stress_cpu_processes": 4,
+  "runs_failed": 0,
+  "runs": [
+    {
+      "phase": "baseline",
+      "iteration": 1,
+      "counts": {
+        "connected": 11492,
+        "http_200": 359,
+        "reused": 359,
+        "http_503": 11492,
+        "server_close": 11492
+      },
+      "p50_ms": 3.098,
+      "p95_ms": 5.115,
+      "workload_seconds": 10.001909332931973,
+      "successful_requests_per_second": 35.89314680327764,
+      "http_503_per_second": 1148.9806213461466,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 2,
+      "counts": {
+        "connected": 12183,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 12183,
+        "server_close": 12183
+      },
+      "p50_ms": 3.046,
+      "p95_ms": 4.546,
+      "workload_seconds": 10.001333874999546,
+      "successful_requests_per_second": 35.99519869043632,
+      "http_503_per_second": 1218.1375156821823,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 3,
+      "counts": {
+        "connected": 12799,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 12799,
+        "server_close": 12799
+      },
+      "p50_ms": 2.959,
+      "p95_ms": 4.064,
+      "workload_seconds": 10.001938082976267,
+      "successful_requests_per_second": 35.99302425324304,
+      "http_503_per_second": 1279.651992825716,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 4,
+      "counts": {
+        "connected": 11816,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 11816,
+        "server_close": 11816
+      },
+      "p50_ms": 3.099,
+      "p95_ms": 4.734,
+      "workload_seconds": 10.002119375043549,
+      "successful_requests_per_second": 35.992371866530796,
+      "http_503_per_second": 1181.349627708133,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 5,
+      "counts": {
+        "connected": 11524,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 11524,
+        "server_close": 11524
+      },
+      "p50_ms": 3.202,
+      "p95_ms": 4.91,
+      "workload_seconds": 10.002459457959048,
+      "successful_requests_per_second": 35.99114812842802,
+      "http_503_per_second": 1152.1166417555683,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 6,
+      "counts": {
+        "connected": 11254,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 11254,
+        "server_close": 11254
+      },
+      "p50_ms": 3.142,
+      "p95_ms": 4.96,
+      "workload_seconds": 10.002917292062193,
+      "successful_requests_per_second": 35.989500811496036,
+      "http_503_per_second": 1125.071783701601,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 7,
+      "counts": {
+        "connected": 12696,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 12696,
+        "server_close": 12696
+      },
+      "p50_ms": 2.982,
+      "p95_ms": 4.178,
+      "workload_seconds": 10.002370875095949,
+      "successful_requests_per_second": 35.991466872752476,
+      "http_503_per_second": 1269.2990650457373,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 8,
+      "counts": {
+        "connected": 13133,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 13133,
+        "server_close": 13133
+      },
+      "p50_ms": 2.929,
+      "p95_ms": 3.981,
+      "workload_seconds": 10.002956875017844,
+      "successful_requests_per_second": 35.989358396524906,
+      "http_503_per_second": 1312.9117883932267,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 9,
+      "counts": {
+        "connected": 11556,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 11556,
+        "server_close": 11556
+      },
+      "p50_ms": 3.109,
+      "p95_ms": 5.094,
+      "workload_seconds": 10.003056207904592,
+      "successful_requests_per_second": 35.98900101306255,
+      "http_503_per_second": 1155.2469325193078,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 10,
+      "counts": {
+        "connected": 11710,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 11710,
+        "server_close": 11710
+      },
+      "p50_ms": 3.169,
+      "p95_ms": 4.847,
+      "workload_seconds": 10.002988666994497,
+      "successful_requests_per_second": 35.98924401342602,
+      "http_503_per_second": 1170.6501316589406,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 11,
+      "counts": {
+        "connected": 11153,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 11153,
+        "server_close": 11153
+      },
+      "p50_ms": 3.165,
+      "p95_ms": 5.276,
+      "workload_seconds": 10.002388415974565,
+      "successful_requests_per_second": 35.991403755632305,
+      "http_503_per_second": 1115.0336835737974,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 12,
+      "counts": {
+        "connected": 11361,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 11361,
+        "server_close": 11361
+      },
+      "p50_ms": 3.216,
+      "p95_ms": 4.963,
+      "workload_seconds": 10.002406166982837,
+      "successful_requests_per_second": 35.99133988263063,
+      "http_503_per_second": 1135.8267011293517,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 13,
+      "counts": {
+        "connected": 10319,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 10319,
+        "server_close": 10319
+      },
+      "p50_ms": 3.427,
+      "p95_ms": 5.945,
+      "workload_seconds": 10.002169458079152,
+      "successful_requests_per_second": 35.992191644904956,
+      "http_503_per_second": 1031.6761821771506,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 14,
+      "counts": {
+        "connected": 12753,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 12753,
+        "server_close": 12753
+      },
+      "p50_ms": 2.969,
+      "p95_ms": 4.19,
+      "workload_seconds": 10.002729292027652,
+      "successful_requests_per_second": 35.99017722962134,
+      "http_503_per_second": 1274.952028359336,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 15,
+      "counts": {
+        "connected": 12019,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 12019,
+        "server_close": 12019
+      },
+      "p50_ms": 3.074,
+      "p95_ms": 4.476,
+      "workload_seconds": 10.002996167051606,
+      "successful_requests_per_second": 35.98921702937235,
+      "http_503_per_second": 1201.5399985445174,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 16,
+      "counts": {
+        "connected": 13161,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 13161,
+        "server_close": 13161
+      },
+      "p50_ms": 2.903,
+      "p95_ms": 3.94,
+      "workload_seconds": 10.002071916940622,
+      "successful_requests_per_second": 35.99254264411596,
+      "http_503_per_second": 1315.8273714978059,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 17,
+      "counts": {
+        "connected": 13269,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 13269,
+        "server_close": 13269
+      },
+      "p50_ms": 2.892,
+      "p95_ms": 3.921,
+      "workload_seconds": 10.003574084024876,
+      "successful_requests_per_second": 35.98713789453501,
+      "http_503_per_second": 1326.4259242294029,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 18,
+      "counts": {
+        "connected": 13074,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 13074,
+        "server_close": 13074
+      },
+      "p50_ms": 2.921,
+      "p95_ms": 4.014,
+      "workload_seconds": 10.003124165930785,
+      "successful_requests_per_second": 35.98875651530036,
+      "http_503_per_second": 1306.9916741139914,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 19,
+      "counts": {
+        "connected": 11108,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 11108,
+        "server_close": 11108
+      },
+      "p50_ms": 3.193,
+      "p95_ms": 5.351,
+      "workload_seconds": 10.002067875000648,
+      "successful_requests_per_second": 35.99255718907793,
+      "http_503_per_second": 1110.5703479341046,
+      "failed": false
+    },
+    {
+      "phase": "baseline",
+      "iteration": 20,
+      "counts": {
+        "connected": 12773,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 12773,
+        "server_close": 12773
+      },
+      "p50_ms": 2.964,
+      "p95_ms": 4.221,
+      "workload_seconds": 10.002462208969519,
+      "successful_requests_per_second": 35.99113822966277,
+      "http_503_per_second": 1276.9855794652294,
+      "failed": false
+    },
+    {
+      "phase": "stress",
+      "iteration": 1,
+      "counts": {
+        "connected": 5184,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 5184,
+        "server_close": 5184
+      },
+      "p50_ms": 6.908,
+      "p95_ms": 12.01,
+      "workload_seconds": 10.005475833895616,
+      "successful_requests_per_second": 35.980297786580586,
+      "http_503_per_second": 518.1162881267604,
+      "failed": false
+    },
+    {
+      "phase": "stress",
+      "iteration": 2,
+      "counts": {
+        "connected": 5336,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 5336,
+        "server_close": 5336
+      },
+      "p50_ms": 6.498,
+      "p95_ms": 12.055,
+      "workload_seconds": 10.003686042036861,
+      "successful_requests_per_second": 35.98673513815114,
+      "http_503_per_second": 533.4033852699291,
+      "failed": false
+    },
+    {
+      "phase": "stress",
+      "iteration": 3,
+      "counts": {
+        "connected": 4760,
+        "http_200": 360,
+        "reused": 359,
+        "http_503": 4759,
+        "server_close": 4759
+      },
+      "p50_ms": 6.898,
+      "p95_ms": 14.425,
+      "workload_seconds": 10.004027749993838,
+      "successful_requests_per_second": 35.98550593786805,
+      "http_503_per_second": 475.70839655087235,
+      "failed": false
+    },
+    {
+      "phase": "stress",
+      "iteration": 4,
+      "counts": {
+        "connected": 5147,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 5147,
+        "server_close": 5147
+      },
+      "p50_ms": 6.757,
+      "p95_ms": 11.737,
+      "workload_seconds": 10.00241712492425,
+      "successful_requests_per_second": 35.991300453061875,
+      "http_503_per_second": 514.575620644193,
+      "failed": false
+    },
+    {
+      "phase": "stress",
+      "iteration": 5,
+      "counts": {
+        "connected": 5024,
+        "http_200": 360,
+        "reused": 360,
+        "http_503": 5024,
+        "server_close": 5024
+      },
+      "p50_ms": 6.843,
+      "p95_ms": 12.464,
+      "workload_seconds": 10.009792249999009,
+      "successful_requests_per_second": 35.96478238597166,
+      "http_503_per_second": 501.9085186308934,
+      "failed": false
+    }
+  ]
+}

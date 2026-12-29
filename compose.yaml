@@ -1,0 +1,37 @@
+services:
+  proxy:
+    build: .
+    image: ${PROXY_IMAGE:-llm-cache-proxy:1.0.0-rc.1}
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      PROXY_BIND: 0.0.0.0
+      PROXY_WORKERS: ${PROXY_WORKERS:-8}
+      PROXY_QUEUE: ${PROXY_QUEUE:-16}
+      CACHE_TRUSTED_LOCAL: ${CACHE_TRUSTED_LOCAL:-0}
+      PROXY_TENANT_KEYS: ${PROXY_TENANT_KEYS:-}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
+      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-67108864}
+      UPSTREAM: ${UPSTREAM:-host.docker.internal:11434}
+      CACHE_CAPACITY: ${CACHE_CAPACITY:-100}
+      LOG_REQUESTS: ${LOG_REQUESTS:-1}
+      SHUTDOWN_TIMEOUT_SECONDS: ${SHUTDOWN_TIMEOUT_SECONDS:-25}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+    mem_limit: 768m
+    cpus: 2
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      start_period: 10s

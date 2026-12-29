@@ -1,0 +1,53 @@
+name: Proxy tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - run: cc -Wall -Wextra -Werror -O2 -pthread -o proxy main.c
+      - run: python3 -m unittest discover -s tests -v
+  sanitizer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, undefined, thread]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - run: cc -Wall -Wextra -Werror -O1 -g -pthread -fsanitize=${{ matrix.sanitizer }} -o proxy main.c
+      - run: python3 -m unittest discover -s tests -v
+        env:
+          ASAN_OPTIONS: abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=1
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - run: docker compose config --quiet
+      - run: docker compose up -d --build --wait --wait-timeout 120
+      - run: curl -fsS http://127.0.0.1:8080/healthz
+      - run: test "$(docker compose exec -T proxy id -u)" != 0
+      - run: docker compose down
+  tls-reliability:
+    # GitHub's ubuntu-24.04 runner is Linux x86-64; this is not a Docker
+    # Desktop/macOS forwarding test.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - run: python3 tests/tls_integration.py
+      - run: python3 tests/benchmark_tls_reuse.py --baseline 20 --stress 5 --duration 10 --output "$RUNNER_TEMP/tls-reuse"
+      - name: Save redacted reliability results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: tls-reuse-results
+          path: ${{ runner.temp }}/tls-reuse
+          if-no-files-found: ignore

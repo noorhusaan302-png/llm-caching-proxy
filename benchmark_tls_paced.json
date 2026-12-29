@@ -1,0 +1,15 @@
+{
+  "sustained_tls": {
+    "ok": 1096,
+    "wrong": 0,
+    "errors": 0,
+    "limited": 0
+  },
+  "sustained_tls_seconds": 60.31,
+  "latency_ms": {
+    "p50": 16.016250010579824,
+    "p95": 20.748874987475574
+  },
+  "error_types": {},
+  "sustained_tls_correct": "PASS"
+}

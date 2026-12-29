@@ -1,0 +1,6 @@
+rss_kib 1824
+opened 800 open_failures 0 seconds 0.09
+responses {'503': 800}
+recovery HTTP/1.1 200 OK
+metrics {"version": "1.0.0-rc.1", "accepted": 804, "completed": 3, "overloaded": 800, "proxy_errors": 1, "cache_hits": 0, "cache_miss_producers": 0, "capacity_evictions": 0, "worker_time_us": 1411684, "active": 1, "queued": 0, "peak_queued": 1, "cache_entries": 0, "cache_bytes": 0, "reject_active": 0, "reject_peak": 512, "reject_evicted": 279}
+sampled_peak_rss_kib 1824
