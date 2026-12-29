@@ -47,6 +47,9 @@ static struct {
 static void request_stop(int sig) { (void)sig; stop_requested = 1; }
 static void shutdown_expired(int sig) { (void)sig; _exit(1); }
 static int io_timeout_seconds = 120;
+static int cache_ttl_seconds = 300;
+static size_t cache_byte_limit = 64 * 1024 * 1024;
+static double deadline_now(void);
 static char tenant_keys[32][65];
 static int tenant_count;
 static int strict_trust;
@@ -67,6 +70,8 @@ typedef struct CacheNode {
     char *key;              // path + credential hash + body: same request = same key
     char *response;         // the full raw HTTP response from upstream
     size_t response_len;
+    size_t bytes;
+    double expires;
     uint64_t hash;
     struct CacheNode *prev, *next;   // LRU list
     struct CacheNode *bucket_next;   // hash chain
@@ -74,6 +79,7 @@ typedef struct CacheNode {
 
 typedef struct {
     int capacity, size;
+    size_t bytes;
     CacheNode *head, *tail;
     CacheNode *buckets[BUCKETS];
     pthread_mutex_t lock;
@@ -114,6 +120,11 @@ static void bucket_remove(LRUCache *c, CacheNode *target) {
     if (*pp) *pp = target->bucket_next;
 }
 
+static void cache_remove(LRUCache *c, CacheNode *n) {
+    list_unlink(c, n); bucket_remove(c, n); c->size--; c->bytes -= n->bytes;
+    free(n->key); free(n->response); free(n);
+}
+
 // Returns a malloc'd copy of the cached response (caller frees), or NULL on a miss.
 // A hit is counted here. A miss is counted by the caller (cache_count_miss) at the moment the
 // request is really sent upstream, so "misses" is the number of cacheable upstream calls.
@@ -121,6 +132,7 @@ static char *cache_get(LRUCache *c, const char *key, size_t *len_out) {
     uint64_t h = fnv1a(key);
     pthread_mutex_lock(&c->lock);
     CacheNode *n = bucket_find(c, key, h);
+    if (n && n->expires <= deadline_now()) { cache_remove(c, n); n = NULL; }
     char *copy = NULL;
     if (n) {
         list_unlink(c, n);            // move to front = most recently used
@@ -139,9 +151,14 @@ static void cache_count_miss(LRUCache *c) {
 }
 
 static void cache_put(LRUCache *c, const char *key, const char *resp, size_t len) {
+    size_t key_bytes = strlen(key) + 1;
+    if (len > SIZE_MAX - sizeof(CacheNode) - key_bytes) return;
+    size_t bytes = sizeof(CacheNode) + key_bytes + len;
+    if (bytes > cache_byte_limit) return;
     uint64_t h = fnv1a(key);
     pthread_mutex_lock(&c->lock);
     CacheNode *n = bucket_find(c, key, h);
+    if (n && n->expires <= deadline_now()) { cache_remove(c, n); n = NULL; }
     if (n) {                          // already cached (two misses raced): just refresh it
         list_unlink(c, n);
         list_push_front(c, n);
@@ -155,19 +172,16 @@ static void cache_put(LRUCache *c, const char *key, const char *resp, size_t len
     if (!n->key || !n->response) { free(n->key); free(n->response); free(n); pthread_mutex_unlock(&c->lock); return; }
     memcpy(n->response, resp, len);
     n->response_len = len;
+    n->bytes = bytes;
+    n->expires = deadline_now() + cache_ttl_seconds;
     n->hash = h;
     n->bucket_next = c->buckets[h % BUCKETS];
     c->buckets[h % BUCKETS] = n;
     list_push_front(c, n);
     c->size++;
 
-    if (c->size > c->capacity) {      // evict the least recently used entry
-        CacheNode *old = c->tail;
-        list_unlink(c, old);
-        bucket_remove(c, old);
-        free(old->key); free(old->response); free(old);
-        c->size--;
-    }
+    c->bytes += bytes;
+    while (c->size > c->capacity || c->bytes > cache_byte_limit) cache_remove(c, c->tail);
     pthread_mutex_unlock(&c->lock);
 }
 
@@ -754,9 +768,11 @@ static void handle_client(int client) {
     // 3. Cache lookup. The key is the path, a hash of the caller's credentials, the API version
     //    headers and the exact body. So the model, prompt, messages and options all have to
     //    match, and two different API keys never share an entry.
-    int cacheable = is_cacheable(method, path) && (!tenant_count || tenant_index >= 0) &&
-        (configured_trusted_local != 0 || tenant_index >= 0) &&
-        (!(strict_trust || configured_trusted_local >= 0) || (!has_auth && !has_key));
+    int cacheable = is_cacheable(method, path) && (!tenant_count || tenant_index >= 0);
+    if (strict_trust || configured_trusted_local >= 0) {
+        int trusted_namespace = tenant_index >= 0 || (!tenant_count && configured_trusted_local == 1);
+        cacheable = cacheable && trusted_namespace && !has_auth && !has_key;
+    }
     char *key = NULL;
     if (cacheable) {
         char cred[65];
@@ -994,6 +1010,12 @@ static int bounded_setting(const char *name, int fallback, int maximum) {
 
 static void load_config(void) {
     const char *v;
+    cache_ttl_seconds = bounded_setting("CACHE_TTL_SECONDS", cache_ttl_seconds, 86400 * 365);
+    if ((v = getenv("CACHE_MAX_BYTES"))) {
+        char *end; errno = 0; unsigned long long n = strtoull(v, &end, 10);
+        if (errno || !*v || *v == '-' || *end || n > SIZE_MAX) { fprintf(stderr, "invalid CACHE_MAX_BYTES\n"); exit(2); }
+        cache_byte_limit = (size_t)n;
+    }
     worker_count = bounded_setting("PROXY_WORKERS", worker_count, MAX_WORKERS);
     queue_capacity = bounded_setting("PROXY_QUEUE", queue_capacity, MAX_QUEUE);
     reject_linger_ms = bounded_setting("REJECT_LINGER_MS", reject_linger_ms, 10000);

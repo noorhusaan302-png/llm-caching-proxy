@@ -208,13 +208,20 @@ class TlsUpstreamTests(unittest.TestCase):
         def call(tenant, key):
             return send("tls tenant isolation", port=8096,
                         headers={**KEY_A, "x-api-key": key, "X-Proxy-Tenant-Key": tenant})
+        bodies = {}
         for tenant, key in ((a, "first"), (b, "first"), (a, "second")):
-            self.assertEqual(call(tenant, key)[1], "MISS")
-            self.assertEqual(call(tenant, key)[1], "HIT")
+            first = call(tenant, key)
+            again = call(tenant, key)
+            self.assertEqual((first[1], again[1]), ("MISS", "HIT"))
+            self.assertEqual(first[2], again[2])
+            bodies[(tenant, key)] = first[2]
+        self.assertEqual(len(set(bodies.values())), 3)
         with cf.ThreadPoolExecutor(12) as pool:
             rows = list(pool.map(lambda i: call(a if i % 2 else b, "first"), range(12)))
         self.assertTrue(all(status.startswith("HTTP/1.1 200") and cache == "HIT"
                             for status, cache, _ in rows))
+        self.assertTrue(all(row[2] == bodies[(a if i % 2 else b, "first")]
+                            for i, row in enumerate(rows)))
 
     def test_untrusted_cert_is_rejected(self):
         log = self.proxy(8093, f"https://localhost:{self.TLS_PORT}")   # no UPSTREAM_CA_FILE
