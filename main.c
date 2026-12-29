@@ -48,6 +48,9 @@ static struct {
 static void request_stop(int sig) { (void)sig; stop_requested = 1; }
 static void shutdown_expired(int sig) { (void)sig; _exit(1); }
 static _Thread_local int linger_needed;
+static _Thread_local int log_status, log_probe;
+static _Thread_local const char *log_cache;
+static int log_requests;
 static int io_timeout_seconds = 120;
 static int cache_ttl_seconds = 300;
 static size_t cache_byte_limit = 64 * 1024 * 1024;
@@ -198,6 +201,7 @@ static int write_all(int fd, const char *buf, size_t len) {
 }
 
 static void send_error(int fd, const char *status, const char *msg) {
+    log_status = atoi(status);
     if (!strncmp(status, "413", 3)) linger_needed = 1;
     char out[512];
     int body_len = snprintf(NULL, 0, "{\"error\": \"%s\"}", msg);
@@ -756,6 +760,7 @@ static void send_metrics(int fd) {
 // Replays a recorded upstream response, adding an X-Cache header after the status line.
 // "Connection: close" tells keep-alive clients not to reuse this socket: we close it.
 static void send_cached(int client, const char *resp, size_t len) {
+    log_status = 200; log_cache = "HIT";
     const char *eol = memchr(resp, '\n', len);
     size_t first_line = eol ? (size_t)(eol - resp) + 1 : 0;
     if (write_all(client, resp, first_line) < 0) return;
@@ -789,6 +794,7 @@ static void handle_client(int client) {
         send_error(client, "400 Bad Request", "Malformed request line"); return;
     }
 
+    log_probe = !strcmp(path, "/healthz") || !strcmp(path, "/readyz") || !strcmp(path, "/metrics") || !strcmp(path, "/proxy/stats");
     if (!strcmp(method, "GET") && !strcmp(path, "/healthz")) { send_json_status(client, "200 OK", "{\"status\":\"ok\"}"); return; }
     if (!strcmp(method, "GET") && !strcmp(path, "/metrics")) { send_metrics(client); return; }
     if (!strcmp(method, "GET") && !strcmp(path, "/readyz")) {
@@ -878,6 +884,7 @@ static void handle_client(int client) {
         // of sending (and paying for) the same request again.
         int role = coalesce ? flight_join(client, key, &flight) : FLIGHT_SOLO;
         if (role == FLIGHT_SERVED || role == FLIGHT_GONE) {
+            if (role == FLIGHT_SERVED) { log_status = 200; log_cache = "HIT"; }
             if (role == FLIGHT_SERVED) printf("[HIT ] %s %s (shared with an identical request)\n", method, path);
             free(key); free(body);
             return;
@@ -935,10 +942,11 @@ static void handle_client(int client) {
         status_end != 12 || upstream_status < 200 || upstream_status > 599) {
         conn_close(&up); send_error(client, "502 Bad Gateway", "Invalid upstream response"); goto done;
     }
+    log_status = upstream_status; log_cache = cacheable ? "MISS" : "BYPASS";
     char transfer[64];
     if ((strict_trust || configured_trusted_local >= 0) &&
         get_header(chunk, "Transfer-Encoding", transfer, sizeof(transfer))) {
-        cacheable = 0; recording = 0;
+        cacheable = 0; recording = 0; log_cache = "BYPASS";
     }
     n = (ssize_t)buffered;
     do {
@@ -1025,7 +1033,8 @@ static void *client_thread(void *arg) {
         int client = pool.sockets[pool.first];
         pool.first = (pool.first + 1) % queue_capacity; pool.queued--; pool.active++;
         pthread_mutex_unlock(&pool.lock);
-        linger_needed = 0; handle_client(client);
+        linger_needed = 0; log_status = 0; log_probe = 1; log_cache = "NONE"; handle_client(client);
+        if (log_requests && !log_probe && log_status) fprintf(stderr, "{\"event\":\"request\",\"status\":%d,\"cache\":\"%s\"}\n", log_status, log_cache);
         if (linger_needed) linger_close(client); else close(client);
         completed_count++;
         pthread_mutex_lock(&pool.lock); pool.active--; pthread_mutex_unlock(&pool.lock);
@@ -1140,6 +1149,7 @@ static void load_config(void) {
         if (*v == '\0' || *end || n < 1 || n > 3600) { fprintf(stderr, "invalid IO_TIMEOUT_SECONDS\n"); exit(2); }
         io_timeout_seconds = (int)n;
     }
+    log_requests = (v = getenv("LOG_REQUESTS")) && !strcmp(v, "1");
     strict_trust = (v = getenv("CACHE_STRICT_TRUST")) && !strcmp(v, "1");
     if ((v = getenv("CACHE_TRUSTED_LOCAL"))) {
         if (strcmp(v, "0") && strcmp(v, "1")) { fprintf(stderr, "invalid CACHE_TRUSTED_LOCAL\n"); exit(2); }
@@ -1269,5 +1279,6 @@ int main(void) {
     pthread_mutex_lock(&pool.lock); pool.closing = 1; pthread_cond_broadcast(&pool.ready); pthread_mutex_unlock(&pool.lock);
     while (atomic_load(&reject_active)) { int ignored = 0; if (service_sockets(-1, 10, &ignored) < 0) break; }
     for (int i = 0; i < started; i++) pthread_join(workers[i], NULL);
-    alarm(0); return started == worker_count ? 0 : 1;
+    alarm(0); if (log_requests) fprintf(stderr, "{\"event\":\"shutdown_complete\"}\n");
+    return started == worker_count ? 0 : 1;
 }
