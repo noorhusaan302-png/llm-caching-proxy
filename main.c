@@ -35,6 +35,10 @@
 
 // ---------------- config (set with environment variables) ----------------
 static int io_timeout_seconds = 120;
+static char tenant_keys[32][65];
+static int tenant_count;
+static int strict_trust;
+static int configured_trusted_local = -1;
 static int  proxy_port = 8080;
 static char bind_addr[64] = "127.0.0.1"; // this computer only, unless PROXY_BIND says otherwise
 static char upstream_host[256] = "127.0.0.1";
@@ -185,12 +189,23 @@ static int get_header(const char *headers, const char *name, char *dest, size_t 
             while (*v == ' ') v++;
             size_t i = 0;
             while (v[i] && v[i] != '\r' && i < dest_size - 1) { dest[i] = v[i]; i++; }
+            int truncated = v[i] != '\r' && v[i] != '\0';
             dest[i] = '\0';
-            return 1;
+            return truncated ? 2 : 1;
         }
         line = strstr(line, "\r\n");
     }
     return 0;
+}
+
+static int header_count(const char *headers, const char *name) {
+    const char *line = strstr(headers, "\r\n"); int count = 0; size_t n = strlen(name);
+    while (line && line[2] != '\r') {
+        line += 2;
+        if (!strncasecmp(line, name, n) && line[n] == ':') count++;
+        line = strstr(line, "\r\n");
+    }
+    return count;
 }
 
 // Does the request path equal `want`, ignoring a query string? (SDKs may add "?beta=true".)
@@ -699,17 +714,35 @@ static void handle_client(int client) {
     int has_aver  = get_header(head, "anthropic-version", aver, sizeof(aver));
     int has_abeta = get_header(head, "anthropic-beta", abeta, sizeof(abeta));
 
+    char tenant[65] = "";
+    int has_tenant = get_header(head, "X-Proxy-Tenant-Key", tenant, sizeof(tenant));
+    if (has_auth == 2 || has_key == 2 || has_aver == 2 || has_abeta == 2 || has_tenant == 2 ||
+        header_count(head, "Authorization") > 1 || header_count(head, "x-api-key") > 1 ||
+        header_count(head, "X-Proxy-Tenant-Key") > 1) {
+        free(body); send_error(client, "400 Bad Request", "Invalid credential headers"); return;
+    }
+    int tenant_index = -1;
+    if (has_tenant && strlen(tenant) == 64) {
+        for (int i = 0; i < tenant_count; i++) {
+            if (CRYPTO_memcmp(tenant_keys[i], tenant, 64) == 0) tenant_index = i;
+        }
+    }
+    if (has_tenant && tenant_index < 0) {
+        free(body); send_error(client, "401 Unauthorized", "Invalid tenant credential"); return;
+    }
     // 3. Cache lookup. The key is the path, a hash of the caller's credentials, the API version
     //    headers and the exact body. So the model, prompt, messages and options all have to
     //    match, and two different API keys never share an entry.
-    int cacheable = is_cacheable(method, path);
+    int cacheable = is_cacheable(method, path) && (!tenant_count || tenant_index >= 0) &&
+        (configured_trusted_local != 0 || tenant_index >= 0) &&
+        (!(strict_trust || configured_trusted_local >= 0) || (!has_auth && !has_key));
     char *key = NULL;
     if (cacheable) {
         char cred[65];
         credential_hash(api_key, auth, cred);
-        size_t key_cap = strlen(path) + strlen(cred) + strlen(aver) + strlen(abeta) + (size_t)body_len + 5;
+        size_t key_cap = strlen(path) + strlen(cred) + strlen(aver) + strlen(abeta) + (size_t)body_len + 32;
         key = malloc(key_cap);
-        if (key && cred[0]) snprintf(key, key_cap, "%s\n%s\n%s\n%s\n%s", path, cred, aver, abeta, body);
+        if (key && cred[0]) snprintf(key, key_cap, "%d\n%s\n%s\n%s\n%s\n%s", tenant_index, path, cred, aver, abeta, body);
         else { free(key); key = NULL; cacheable = 0; }
     }
 
@@ -848,6 +881,27 @@ static void load_config(void) {
         char *end; long n = strtol(v, &end, 10);
         if (*v == '\0' || *end || n < 1 || n > 3600) { fprintf(stderr, "invalid IO_TIMEOUT_SECONDS\n"); exit(2); }
         io_timeout_seconds = (int)n;
+    }
+    strict_trust = (v = getenv("CACHE_STRICT_TRUST")) && !strcmp(v, "1");
+    if ((v = getenv("CACHE_TRUSTED_LOCAL"))) {
+        if (strcmp(v, "0") && strcmp(v, "1")) { fprintf(stderr, "invalid CACHE_TRUSTED_LOCAL\n"); exit(2); }
+        configured_trusted_local = !strcmp(v, "1");
+    }
+    if ((v = getenv("PROXY_TENANT_KEYS")) && *v) {
+        const char *start = v;
+        while (*start) {
+            const char *end = strchr(start, ','); size_t len = end ? (size_t)(end - start) : strlen(start);
+            if (tenant_count == 32 || len != 64 || strspn(start, "0123456789abcdefABCDEF") < 64) {
+                fprintf(stderr, "invalid tenant key configuration\n"); exit(2);
+            }
+            for (int i = 0; i < tenant_count; i++) if (!memcmp(tenant_keys[i], start, 64)) {
+                fprintf(stderr, "duplicate tenant key configuration\n"); exit(2);
+            }
+            memcpy(tenant_keys[tenant_count++], start, 64);
+            if (!end) break;
+            start = end + 1;
+            if (!*start) { fprintf(stderr, "invalid tenant key configuration\n"); exit(2); }
+        }
     }
     if ((v = getenv("PROXY_PORT"))) proxy_port = atoi(v);
     if ((v = getenv("PROXY_BIND")) && *v) snprintf(bind_addr, sizeof(bind_addr), "%s", v);
