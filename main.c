@@ -19,6 +19,8 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
+#include <sys/time.h>
 #include <time.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -34,6 +36,16 @@
 #define WAIT_SLICE_MS  250               // how often a waiting request checks its own client
 
 // ---------------- config (set with environment variables) ----------------
+enum { MAX_WORKERS = 128, MAX_QUEUE = 1024 };
+static int worker_count = 32, queue_capacity = 64, reject_linger_ms = 2000;
+static volatile sig_atomic_t stop_requested;
+static _Atomic unsigned long long reject_active, reject_peak, reject_evicted;
+static struct {
+    pthread_mutex_t lock; pthread_cond_t ready;
+    int sockets[MAX_QUEUE]; int first, queued, closing;
+} pool = {.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
+static void request_stop(int sig) { (void)sig; stop_requested = 1; }
+static void shutdown_expired(int sig) { (void)sig; _exit(1); }
 static int io_timeout_seconds = 120;
 static char tenant_keys[32][65];
 static int tenant_count;
@@ -356,6 +368,14 @@ static int wait_io(int fd, short events, double deadline) {
         if (errno != EINTR) return -1;
     }
 }
+static ssize_t read_before(int fd, char *bytes, size_t count, double deadline) {
+    for (;;) {
+        if (wait_io(fd, POLLIN, deadline) < 0) return -1;
+        ssize_t n = recv(fd, bytes, count, MSG_DONTWAIT);
+        if (n >= 0) return n;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+    }
+}
 // ---------------- upstream connection (plain TCP, or TLS for https:// upstreams) ----------------
 typedef struct { int fd; SSL *ssl; } Conn;
 
@@ -665,12 +685,13 @@ static void send_cached(int client, const char *resp, size_t len) {
 }
 
 static void handle_client(int client) {
-    // 1. Read until the end of the headers.
+    // One deadline bounds the entire incoming header and body.
+    double request_deadline = deadline_now() + io_timeout_seconds;
     char head[HEADER_MAX + 1];
     size_t got = 0;
     char *end_of_headers = NULL;
     while (got < HEADER_MAX) {
-        ssize_t n = read(client, head + got, HEADER_MAX - got);
+        ssize_t n = read_before(client, head + got, HEADER_MAX - got, request_deadline);
         if (n <= 0) break;
         got += (size_t)n;
         head[got] = '\0';
@@ -699,7 +720,7 @@ static void handle_client(int client) {
     if (have > (size_t)body_len) have = (size_t)body_len;
     memcpy(body, head + header_len, have);
     while (have < (size_t)body_len) {
-        ssize_t n = read(client, body + have, (size_t)body_len - have);
+        ssize_t n = read_before(client, body + have, (size_t)body_len - have, request_deadline);
         if (n <= 0) break;
         have += (size_t)n;
     }
@@ -868,15 +889,114 @@ done:
 }
 
 static void *client_thread(void *arg) {
-    int client = *(int *)arg;
-    free(arg);
-    handle_client(client);
-    close(client);
-    return NULL;
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&pool.lock);
+        while (!pool.queued && !pool.closing) pthread_cond_wait(&pool.ready, &pool.lock);
+        if (!pool.queued) { pthread_mutex_unlock(&pool.lock); return NULL; }
+        int client = pool.sockets[pool.first];
+        pool.first = (pool.first + 1) % queue_capacity; pool.queued--;
+        pthread_mutex_unlock(&pool.lock);
+        handle_client(client); close(client);
+    }
+}
+
+enum { MAX_REJECTS = 512, REJECT_MAX_BYTES = 65536 };
+static const char reject_response[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+typedef struct { int fd, eof; size_t sent, drained; double deadline; } Rejection;
+static Rejection rejects[MAX_REJECTS];
+
+static void reject_close(Rejection *r) {
+    // Empty the receive buffer first: close() with unread input sends a reset.
+    char bytes[4096];
+    while (r->drained < REJECT_MAX_BYTES) {
+        ssize_t n = recv(r->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+        if (n <= 0) break;
+        r->drained += (size_t)n;
+    }
+    close(r->fd);
+    r->fd = -1;
+    reject_active--;
+}
+
+static void reject_send(Rejection *r) {
+    size_t total = sizeof(reject_response) - 1;
+    ssize_t n = send(r->fd, reject_response + r->sent, total - r->sent, MSG_DONTWAIT);
+    if (n > 0) {
+        r->sent += (size_t)n;
+        if (r->sent == total) shutdown(r->fd, SHUT_WR);
+    } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        r->eof = 1;
+        r->sent = total;   // peer is gone; nothing left to deliver
+    }
+}
+
+static void reject_enqueue(int client) {
+    Rejection *slot = NULL;
+    for (int i = 0; i < MAX_REJECTS; i++) {
+        if (rejects[i].fd < 0) { slot = &rejects[i]; break; }
+        if (!slot || rejects[i].deadline < slot->deadline) slot = &rejects[i];
+    }
+    if (slot->fd >= 0) {   // full: the oldest has had the longest chance to finish
+        reject_close(slot);
+        reject_evicted++;
+    }
+    *slot = (Rejection){.fd = client, .deadline = deadline_now() + reject_linger_ms / 1000.0};
+    unsigned long long count = ++reject_active;
+    if (count > atomic_load(&reject_peak)) atomic_store(&reject_peak, count);
+    reject_send(slot);
+}
+
+static void reject_advance(Rejection *r, short events, double now) {
+    int close_it = now >= r->deadline || (events & (POLLERR | POLLNVAL));
+    size_t total = sizeof(reject_response) - 1;
+    if (!close_it && r->sent < total && (events & POLLOUT)) reject_send(r);
+    if (!close_it && !r->eof && (events & (POLLIN | POLLHUP))) {
+        char bytes[4096];
+        ssize_t n = recv(r->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+        if (n > 0) { r->drained += (size_t)n; if (r->drained >= REJECT_MAX_BYTES) close_it = 1; }
+        else if (n == 0) r->eof = 1;
+        else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) close_it = 1;
+    }
+    if (close_it || (r->eof && r->sent == total)) reject_close(r);
+}
+
+// Wait up to timeout_ms for the listener or a rejected socket. Only live
+// descriptors are passed to poll(), which fails if the count exceeds RLIMIT_NOFILE.
+static int service_sockets(int server_fd, int timeout_ms, int *incoming) {
+    struct pollfd polls[MAX_REJECTS + 1];
+    Rejection *slots[MAX_REJECTS + 1];
+    nfds_t count = 0;
+    if (server_fd >= 0) polls[count++] = (struct pollfd){.fd = server_fd, .events = POLLIN};
+    nfds_t first = count;
+    for (int i = 0; i < MAX_REJECTS; i++) {
+        if (rejects[i].fd < 0) continue;
+        slots[count] = &rejects[i];
+        polls[count++] = (struct pollfd){.fd = rejects[i].fd,
+            .events = (rejects[i].eof ? 0 : POLLIN) | (rejects[i].sent < sizeof(reject_response) - 1 ? POLLOUT : 0)};
+    }
+    int ready = poll(polls, count, timeout_ms);
+    if (ready < 0) return errno == EINTR ? 0 : -1;
+    double now = deadline_now();
+    for (nfds_t i = first; i < count; i++) reject_advance(slots[i], polls[i].revents, now);
+    *incoming = first && (polls[0].revents & POLLIN);
+    return 0;
+}
+
+static int bounded_setting(const char *name, int fallback, int maximum) {
+    const char *value = getenv(name); if (!value) return fallback;
+    char *end; errno = 0; long n = strtol(value, &end, 10);
+    if (errno || !*value || *end || n < 1 || n > maximum) {
+        fprintf(stderr, "invalid setting: %s\n", name); exit(2);
+    }
+    return (int)n;
 }
 
 static void load_config(void) {
     const char *v;
+    worker_count = bounded_setting("PROXY_WORKERS", worker_count, MAX_WORKERS);
+    queue_capacity = bounded_setting("PROXY_QUEUE", queue_capacity, MAX_QUEUE);
+    reject_linger_ms = bounded_setting("REJECT_LINGER_MS", reject_linger_ms, 10000);
     if ((v = getenv("IO_TIMEOUT_SECONDS"))) {
         char *end; long n = strtol(v, &end, 10);
         if (*v == '\0' || *end || n < 1 || n > 3600) { fprintf(stderr, "invalid IO_TIMEOUT_SECONDS\n"); exit(2); }
@@ -972,14 +1092,43 @@ int main(void) {
     printf("LLM caching proxy on :%d -> upstream %s%s:%s (cache capacity %d)\n",
            proxy_port, upstream_tls ? "https://" : "", upstream_host, upstream_port, cache_capacity);
 
-    while (1) {
+    struct sigaction sa = {.sa_handler = request_stop};
+    sigemptyset(&sa.sa_mask); sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
+    sigset_t blocked; sigemptyset(&blocked); sigaddset(&blocked, SIGINT); sigaddset(&blocked, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+    pthread_t workers[MAX_WORKERS]; int started = 0;
+    while (started < worker_count && !pthread_create(&workers[started], NULL, client_thread, NULL)) started++;
+    pthread_sigmask(SIG_UNBLOCK, &blocked, NULL);
+    for (int i = 0; i < MAX_REJECTS; i++) rejects[i].fd = -1;
+    if (started != worker_count) stop_requested = 1;
+    while (!stop_requested) {
+        int incoming = 0;
+        if (service_sockets(server_fd, atomic_load(&reject_active) ? 10 : 200, &incoming) < 0) break;
+        if (!incoming || stop_requested) continue;
         int client = accept(server_fd, NULL, NULL);
-        if (client < 0) continue;
-        int *arg = malloc(sizeof(int));
-        if (!arg) { close(client); continue; }
-        *arg = client;
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, client_thread, arg) != 0) { close(client); free(arg); continue; }
-        pthread_detach(tid);   // thread cleans itself up when done
+        if (client < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED || errno == EPROTO) continue;
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                struct timespec pause = {.tv_nsec = 20000000}; nanosleep(&pause, NULL); continue;
+            }
+            break;
+        }
+        struct timeval tv = {.tv_sec = io_timeout_seconds};
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        pthread_mutex_lock(&pool.lock);
+        if (pool.queued == queue_capacity) {
+            pthread_mutex_unlock(&pool.lock); reject_enqueue(client);
+        } else {
+            pool.sockets[(pool.first + pool.queued) % queue_capacity] = client;
+            pool.queued++; pthread_cond_signal(&pool.ready); pthread_mutex_unlock(&pool.lock);
+        }
     }
+    close(server_fd);
+    struct sigaction expire = {.sa_handler = shutdown_expired};
+    sigemptyset(&expire.sa_mask); sigaction(SIGALRM, &expire, NULL); alarm(25);
+    pthread_mutex_lock(&pool.lock); pool.closing = 1; pthread_cond_broadcast(&pool.ready); pthread_mutex_unlock(&pool.lock);
+    while (atomic_load(&reject_active)) { int ignored = 0; if (service_sockets(-1, 10, &ignored) < 0) break; }
+    for (int i = 0; i < started; i++) pthread_join(workers[i], NULL);
+    alarm(0); return started == worker_count ? 0 : 1;
 }

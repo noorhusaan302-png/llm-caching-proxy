@@ -69,7 +69,9 @@ def start_proxy(upstream_port, **env):
     port = free_port()
     proc = subprocess.Popen([PROXY], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             env={**os.environ, "PROXY_PORT": str(port), "UPSTREAM": f"127.0.0.1:{upstream_port}",
-                                 "CACHE_CAPACITY": "100", **env})
+                                 # The 64-client herd checks require 63 followers and
+                                 # a concurrent stats request to occupy workers.
+                                 "PROXY_WORKERS": "128", "CACHE_CAPACITY": "100", **env})
     def up():
         try:
             stats(port); return True
