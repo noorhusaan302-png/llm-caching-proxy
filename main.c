@@ -37,15 +37,17 @@
 
 // ---------------- config (set with environment variables) ----------------
 enum { MAX_WORKERS = 128, MAX_QUEUE = 1024 };
-static int worker_count = 32, queue_capacity = 64, reject_linger_ms = 2000;
+static int worker_count = 32, queue_capacity = 64, reject_linger_ms = 2000, shutdown_timeout_seconds = 25;
+static _Atomic unsigned long long accepted_count, completed_count, overloaded_count;
 static volatile sig_atomic_t stop_requested;
 static _Atomic unsigned long long reject_active, reject_peak, reject_evicted;
 static struct {
     pthread_mutex_t lock; pthread_cond_t ready;
-    int sockets[MAX_QUEUE]; int first, queued, closing;
+    int sockets[MAX_QUEUE]; int first, queued, active, peak_queued, closing;
 } pool = {.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
 static void request_stop(int sig) { (void)sig; stop_requested = 1; }
 static void shutdown_expired(int sig) { (void)sig; _exit(1); }
+static _Thread_local int linger_needed;
 static int io_timeout_seconds = 120;
 static int cache_ttl_seconds = 300;
 static size_t cache_byte_limit = 64 * 1024 * 1024;
@@ -196,12 +198,36 @@ static int write_all(int fd, const char *buf, size_t len) {
 }
 
 static void send_error(int fd, const char *status, const char *msg) {
+    if (!strncmp(status, "413", 3)) linger_needed = 1;
     char out[512];
     int body_len = snprintf(NULL, 0, "{\"error\": \"%s\"}", msg);
     snprintf(out, sizeof(out),
         "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n{\"error\": \"%s\"}",
         status, body_len, msg);
     write_all(fd, out, strlen(out));
+}
+
+static int valid_headers(const char *message, const char *end) {
+    const char *line = strstr(message, "\r\n");
+    if (!line || line > end) return 0;
+    for (const char *p = message; p < line; p++) {
+        if ((unsigned char)*p < 32 || *p == 127) return 0;
+    }
+    while (line < end) {
+        line += 2;
+        const char *finish = strstr(line, "\r\n");
+        const char *colon = strchr(line, ':');
+        if (!finish || !colon || colon == line || colon >= finish) return 0;
+        for (const char *p = line; p < colon; p++) {
+            if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                  (*p >= '0' && *p <= '9') || strchr("!#$%&'*+-.^_`|~", *p))) return 0;
+        }
+        for (const char *p = colon + 1; p < finish; p++) {
+            if (((unsigned char)*p < 32 && *p != '\t') || *p == 127) return 0;
+        }
+        line = finish;
+    }
+    return line == end;
 }
 
 // Case-insensitive header lookup. Copies the value into dest. Returns 1 if found.
@@ -238,6 +264,29 @@ static int header_count(const char *headers, const char *name) {
 static int path_is(const char *path, const char *want) {
     size_t n = strlen(want);
     return strncmp(path, want, n) == 0 && (path[n] == '\0' || path[n] == '?');
+}
+
+static int has_unknown_request_header(const char *headers) {
+    static const char *allowed[] = {"Host", "Content-Length", "Content-Type", "X-Proxy-Tenant-Key",
+        "Connection", "User-Agent", "Accept", "Accept-Encoding", "Authorization", "x-api-key",
+        "anthropic-version", "anthropic-beta"};
+    const char *line = strstr(headers, "\r\n");
+    while (line && line[2] != '\r') {
+        line += 2;
+        const char *end = strstr(line, "\r\n");
+        const char *colon = memchr(line, ':', (size_t)(end - line));
+        size_t len = (size_t)(colon - line);
+        int known = 0;
+        for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+            if (strlen(allowed[i]) == len && strncasecmp(line, allowed[i], len) == 0) {
+                known = 1;
+                break;
+            }
+        }
+        if (!known) return 1;
+        line = end;
+    }
+    return 0;
 }
 
 // Only generation requests are worth caching. Everything else (model lists, pulls...) passes through.
@@ -687,6 +736,22 @@ static void send_stats(int fd) {
     write_all(fd, out, (size_t)ol);
 }
 
+static void send_json_status(int fd, const char *status, const char *json) {
+    char response[1024];
+    int n = snprintf(response, sizeof(response), "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s", status, strlen(json), json);
+    if (n > 0 && (size_t)n < sizeof(response)) write_all(fd, response, (size_t)n);
+}
+static void send_metrics(int fd) {
+    pthread_mutex_lock(&pool.lock);
+    int queued = pool.queued, active = pool.active, peak = pool.peak_queued;
+    pthread_mutex_unlock(&pool.lock);
+    char json[512];
+    snprintf(json, sizeof(json), "{\"accepted\":%llu,\"completed\":%llu,\"overloaded\":%llu,\"queued\":%d,\"active\":%d,\"peak_queued\":%d,\"reject_active\":%llu,\"reject_peak\":%llu,\"reject_evicted\":%llu}",
+        atomic_load(&accepted_count), atomic_load(&completed_count), atomic_load(&overloaded_count), queued, active, peak,
+        atomic_load(&reject_active), atomic_load(&reject_peak), atomic_load(&reject_evicted));
+    send_json_status(fd, "200 OK", json);
+}
+
 // ---------------- request handling ----------------
 // Replays a recorded upstream response, adding an X-Cache header after the status line.
 // "Connection: close" tells keep-alive clients not to reuse this socket: we close it.
@@ -712,6 +777,11 @@ static void handle_client(int client) {
         if ((end_of_headers = strstr(head, "\r\n\r\n"))) break;
     }
     if (!end_of_headers) { send_error(client, "400 Bad Request", "Malformed request"); return; }
+    if (!valid_headers(head, end_of_headers)) { send_error(client, "400 Bad Request", "Invalid header field"); return; }
+    if (header_count(head, "Host") > 1 || header_count(head, "Content-Length") > 1 ||
+        header_count(head, "Transfer-Encoding") > 0) {
+        send_error(client, "400 Bad Request", "Invalid framing headers"); return;
+    }
     size_t header_len = (size_t)(end_of_headers - head) + 4;
 
     char method[16] = {0}, path[2048] = {0};
@@ -719,6 +789,14 @@ static void handle_client(int client) {
         send_error(client, "400 Bad Request", "Malformed request line"); return;
     }
 
+    if (!strcmp(method, "GET") && !strcmp(path, "/healthz")) { send_json_status(client, "200 OK", "{\"status\":\"ok\"}"); return; }
+    if (!strcmp(method, "GET") && !strcmp(path, "/metrics")) { send_metrics(client); return; }
+    if (!strcmp(method, "GET") && !strcmp(path, "/readyz")) {
+        int upstream = connect_tcp();
+        if (upstream < 0) send_json_status(client, "503 Service Unavailable", "{\"status\":\"upstream_unreachable\"}");
+        else { close(upstream); send_json_status(client, "200 OK", "{\"status\":\"ready\"}"); }
+        return;
+    }
     // The proxy's own counters, for benchmarks and monitoring. Never forwarded upstream.
     if (strcmp(method, "GET") == 0 && path_is(path, "/proxy/stats")) { send_stats(client); return; }
 
@@ -768,7 +846,7 @@ static void handle_client(int client) {
     // 3. Cache lookup. The key is the path, a hash of the caller's credentials, the API version
     //    headers and the exact body. So the model, prompt, messages and options all have to
     //    match, and two different API keys never share an entry.
-    int cacheable = is_cacheable(method, path) && (!tenant_count || tenant_index >= 0);
+    int cacheable = is_cacheable(method, path) && !has_unknown_request_header(head) && (!tenant_count || tenant_index >= 0);
     if (strict_trust || configured_trusted_local >= 0) {
         int trusted_namespace = tenant_index >= 0 || (!tenant_count && configured_trusted_local == 1);
         cacheable = cacheable && trusted_namespace && !has_auth && !has_key;
@@ -840,9 +918,30 @@ static void handle_client(int client) {
     // 5. Stream the response to the client as it arrives (so streaming still feels live)
     //    while also recording it, so it can be cached once it's complete.
     int recording = cacheable, header_injected = 0, client_left = 0, stopped_early = 0;
-    char chunk[16384];
-    ssize_t n;
-    while ((n = conn_read(&up, chunk, sizeof(chunk))) > 0) {
+    char chunk[HEADER_MAX + 1];
+    ssize_t n = 0;
+    size_t buffered = 0;
+    char *response_end = NULL;
+    while (buffered < HEADER_MAX) {
+        n = conn_read(&up, chunk + buffered, HEADER_MAX - buffered);
+        if (n <= 0) break;
+        buffered += (size_t)n;
+        chunk[buffered] = '\0';
+        if ((response_end = strstr(chunk, "\r\n\r\n"))) break;
+    }
+    int upstream_status = 0, status_end = 0;
+    if (!response_end || !valid_headers(chunk, response_end) ||
+        sscanf(chunk, "HTTP/1.%*1[01] %3d%n", &upstream_status, &status_end) != 1 ||
+        status_end != 12 || upstream_status < 200 || upstream_status > 599) {
+        conn_close(&up); send_error(client, "502 Bad Gateway", "Invalid upstream response"); goto done;
+    }
+    char transfer[64];
+    if ((strict_trust || configured_trusted_local >= 0) &&
+        get_header(chunk, "Transfer-Encoding", transfer, sizeof(transfer))) {
+        cacheable = 0; recording = 0;
+    }
+    n = (ssize_t)buffered;
+    do {
         if (recording) {
             if (rec_len + (size_t)n > RESPONSE_MAX) { recording = 0; free(record); record = NULL; }
             else {
@@ -871,7 +970,7 @@ static void handle_client(int client) {
         // Our client is gone. Normally that ends the upstream call. But if identical requests
         // are waiting on this one, keep reading (and recording) so they still get their answer.
         if (client_left && !(flight && flight_has_followers(flight))) { stopped_early = 1; break; }
-    }
+    } while ((n = conn_read(&up, chunk, HEADER_MAX)) > 0);
     int clean_close = (n == 0);       // otherwise only framing can prove the response is whole
     conn_close(&up);
     if (!header_injected && !client_left) {   // upstream accepted the connection but sent nothing back
@@ -904,6 +1003,19 @@ done:
     free(key); free(body);
 }
 
+static void linger_close(int fd) {
+    shutdown(fd, SHUT_WR);
+    double deadline = deadline_now() + 1.0;
+    size_t drained = 0;
+    char bytes[16384];
+    while (drained < 2 * (size_t)BODY_MAX) {
+        ssize_t n = read_before(fd, bytes, sizeof(bytes), deadline);
+        if (n <= 0) break;
+        drained += (size_t)n;
+    }
+    close(fd);
+}
+
 static void *client_thread(void *arg) {
     (void)arg;
     for (;;) {
@@ -911,9 +1023,12 @@ static void *client_thread(void *arg) {
         while (!pool.queued && !pool.closing) pthread_cond_wait(&pool.ready, &pool.lock);
         if (!pool.queued) { pthread_mutex_unlock(&pool.lock); return NULL; }
         int client = pool.sockets[pool.first];
-        pool.first = (pool.first + 1) % queue_capacity; pool.queued--;
+        pool.first = (pool.first + 1) % queue_capacity; pool.queued--; pool.active++;
         pthread_mutex_unlock(&pool.lock);
-        handle_client(client); close(client);
+        linger_needed = 0; handle_client(client);
+        if (linger_needed) linger_close(client); else close(client);
+        completed_count++;
+        pthread_mutex_lock(&pool.lock); pool.active--; pthread_mutex_unlock(&pool.lock);
     }
 }
 
@@ -1018,6 +1133,7 @@ static void load_config(void) {
     }
     worker_count = bounded_setting("PROXY_WORKERS", worker_count, MAX_WORKERS);
     queue_capacity = bounded_setting("PROXY_QUEUE", queue_capacity, MAX_QUEUE);
+    shutdown_timeout_seconds = bounded_setting("SHUTDOWN_TIMEOUT_SECONDS", shutdown_timeout_seconds, 3600);
     reject_linger_ms = bounded_setting("REJECT_LINGER_MS", reject_linger_ms, 10000);
     if ((v = getenv("IO_TIMEOUT_SECONDS"))) {
         char *end; long n = strtol(v, &end, 10);
@@ -1135,20 +1251,21 @@ int main(void) {
             }
             break;
         }
+        accepted_count++;
         struct timeval tv = {.tv_sec = io_timeout_seconds};
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         pthread_mutex_lock(&pool.lock);
         if (pool.queued == queue_capacity) {
-            pthread_mutex_unlock(&pool.lock); reject_enqueue(client);
+            pthread_mutex_unlock(&pool.lock); overloaded_count++; reject_enqueue(client);
         } else {
             pool.sockets[(pool.first + pool.queued) % queue_capacity] = client;
-            pool.queued++; pthread_cond_signal(&pool.ready); pthread_mutex_unlock(&pool.lock);
+            pool.queued++; if (pool.queued > pool.peak_queued) pool.peak_queued = pool.queued; pthread_cond_signal(&pool.ready); pthread_mutex_unlock(&pool.lock);
         }
     }
     close(server_fd);
     struct sigaction expire = {.sa_handler = shutdown_expired};
-    sigemptyset(&expire.sa_mask); sigaction(SIGALRM, &expire, NULL); alarm(25);
+    sigemptyset(&expire.sa_mask); sigaction(SIGALRM, &expire, NULL); alarm((unsigned)shutdown_timeout_seconds);
     pthread_mutex_lock(&pool.lock); pool.closing = 1; pthread_cond_broadcast(&pool.ready); pthread_mutex_unlock(&pool.lock);
     while (atomic_load(&reject_active)) { int ignored = 0; if (service_sockets(-1, 10, &ignored) < 0) break; }
     for (int i = 0; i < started; i++) pthread_join(workers[i], NULL);
