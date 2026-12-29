@@ -293,6 +293,14 @@ static int has_unknown_request_header(const char *headers) {
     return 0;
 }
 
+// Log only fixed route names, never an arbitrary path or query.
+static const char *safe_log_route(const char *path) {
+    static const char *routes[] = {"/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions", "/v1/messages"};
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++)
+        if (path_is(path, routes[i])) return routes[i];
+    return "other";
+}
+
 // Only generation requests are worth caching. Everything else (model lists, pulls...) passes through.
 static int is_cacheable(const char *method, const char *path) {
     if (strcmp(method, "POST") != 0) return 0;
@@ -878,7 +886,7 @@ static void handle_client(int client) {
         char *cached = cache_get(&cache, key, &cached_len);
         if (cached) {
             send_cached(client, cached, cached_len);
-            printf("[HIT ] %s %s\n", method, path);
+            printf("[HIT ] %s %s\n", method, safe_log_route(path));
             free(cached); free(key); free(body);
             return;
         }
@@ -887,7 +895,7 @@ static void handle_client(int client) {
         int role = coalesce ? flight_join(client, key, &flight) : FLIGHT_SOLO;
         if (role == FLIGHT_SERVED || role == FLIGHT_GONE) {
             if (role == FLIGHT_SERVED) { log_status = 200; log_cache = "HIT"; }
-            if (role == FLIGHT_SERVED) printf("[HIT ] %s %s (shared with an identical request)\n", method, path);
+            if (role == FLIGHT_SERVED) printf("[HIT ] %s %s (shared with an identical request)\n", method, safe_log_route(path));
             free(key); free(body);
             return;
         }
@@ -997,9 +1005,9 @@ static void handle_client(int client) {
         strncmp(record + 9, "200", 3) == 0 && response_complete(record, rec_len, clean_close)) {
         cache_put(&cache, key, record, rec_len);
         cached_ok = 1;
-        printf("[MISS] %s %s (cached %zu bytes)\n", method, path, rec_len);
+        printf("[MISS] %s %s (cached %zu bytes)\n", method, safe_log_route(path), rec_len);
     } else {
-        printf("[PASS] %s %s\n", method, path);
+        printf("[PASS] %s %s\n", method, safe_log_route(path));
     }
 
 done:

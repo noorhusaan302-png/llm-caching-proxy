@@ -146,10 +146,12 @@ class ClaudeApiTests(unittest.TestCase):
     def test_api_key_never_appears_in_the_log(self):
         send("log check", headers=KEY_A)
         send("log check", headers={"Authorization": "Bearer secret-token-xyz", "anthropic-version": "2023-06-01"})
+        request('/unknown?token=private-query-token', method='GET', port=PORT)
         log = read_file(self.log)
         self.assertIn("/v1/messages", log)             # the request was logged...
         self.assertNotIn("sk-ant-test", log)           # ...without the credentials
         self.assertNotIn("secret-token-xyz", log)
+        self.assertNotIn("private-query-token", log)
 
 @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command to make a test certificate")
 class TlsUpstreamTests(unittest.TestCase):
