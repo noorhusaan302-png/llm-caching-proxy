@@ -809,8 +809,10 @@ static void handle_client(int client) {
     // 2. Read the whole body using Content-Length (the old version did a single 8 KB read).
     char cl[32] = "0";
     get_header(head, "Content-Length", cl, sizeof(cl));
-    long body_len = strtol(cl, NULL, 10);
-    if (body_len < 0 || body_len > BODY_MAX) { send_error(client, "413 Payload Too Large", "Request body too large"); return; }
+    char *length_end; errno = 0;
+    long body_len = strtol(cl, &length_end, 10);
+    if (errno || length_end == cl || *length_end || body_len < 0) { send_error(client, "400 Bad Request", "Invalid content length"); return; }
+    if (body_len > BODY_MAX) { send_error(client, "413 Payload Too Large", "Request body too large"); return; }
 
     char *body = malloc((size_t)body_len + 1);
     if (!body) { send_error(client, "500 Internal Server Error", "Out of memory"); return; }
@@ -944,8 +946,10 @@ static void handle_client(int client) {
     }
     log_status = upstream_status; log_cache = cacheable ? "MISS" : "BYPASS";
     char transfer[64];
+    char response_length_header[64];
     if ((strict_trust || configured_trusted_local >= 0) &&
-        get_header(chunk, "Transfer-Encoding", transfer, sizeof(transfer))) {
+        (get_header(chunk, "Transfer-Encoding", transfer, sizeof(transfer)) ||
+         !get_header(chunk, "Content-Length", response_length_header, sizeof(response_length_header)))) {
         cacheable = 0; recording = 0; log_cache = "BYPASS";
     }
     n = (ssize_t)buffered;
