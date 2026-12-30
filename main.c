@@ -17,6 +17,10 @@
 #include <signal.h>
 #include <errno.h>
 #include <poll.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdatomic.h>
+#include <sys/time.h>
 #include <time.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -32,6 +36,29 @@
 #define WAIT_SLICE_MS  250               // how often a waiting request checks its own client
 
 // ---------------- config (set with environment variables) ----------------
+enum { MAX_WORKERS = 128, MAX_QUEUE = 1024 };
+static int worker_count = 32, queue_capacity = 64, reject_linger_ms = 2000, shutdown_timeout_seconds = 25;
+static _Atomic unsigned long long accepted_count, completed_count, overloaded_count;
+static volatile sig_atomic_t stop_requested;
+static _Atomic unsigned long long reject_active, reject_peak, reject_evicted;
+static struct {
+    pthread_mutex_t lock; pthread_cond_t ready;
+    int sockets[MAX_QUEUE]; int first, queued, active, peak_queued, closing;
+} pool = {.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
+static void request_stop(int sig) { (void)sig; stop_requested = 1; }
+static void shutdown_expired(int sig) { (void)sig; _exit(1); }
+static _Thread_local int linger_needed;
+static _Thread_local int log_status, log_probe;
+static _Thread_local const char *log_cache;
+static int log_requests;
+static int io_timeout_seconds = 120;
+static int cache_ttl_seconds = 300;
+static size_t cache_byte_limit = 64 * 1024 * 1024;
+static double deadline_now(void);
+static char tenant_keys[32][65];
+static int tenant_count;
+static int strict_trust;
+static int configured_trusted_local = -1;
 static int  proxy_port = 8080;
 static char bind_addr[64] = "127.0.0.1"; // this computer only, unless PROXY_BIND says otherwise
 static char upstream_host[256] = "127.0.0.1";
@@ -48,6 +75,8 @@ typedef struct CacheNode {
     char *key;              // path + credential hash + body: same request = same key
     char *response;         // the full raw HTTP response from upstream
     size_t response_len;
+    size_t bytes;
+    double expires;
     uint64_t hash;
     struct CacheNode *prev, *next;   // LRU list
     struct CacheNode *bucket_next;   // hash chain
@@ -55,6 +84,7 @@ typedef struct CacheNode {
 
 typedef struct {
     int capacity, size;
+    size_t bytes;
     CacheNode *head, *tail;
     CacheNode *buckets[BUCKETS];
     pthread_mutex_t lock;
@@ -95,6 +125,11 @@ static void bucket_remove(LRUCache *c, CacheNode *target) {
     if (*pp) *pp = target->bucket_next;
 }
 
+static void cache_remove(LRUCache *c, CacheNode *n) {
+    list_unlink(c, n); bucket_remove(c, n); c->size--; c->bytes -= n->bytes;
+    free(n->key); free(n->response); free(n);
+}
+
 // Returns a malloc'd copy of the cached response (caller frees), or NULL on a miss.
 // A hit is counted here. A miss is counted by the caller (cache_count_miss) at the moment the
 // request is really sent upstream, so "misses" is the number of cacheable upstream calls.
@@ -102,6 +137,7 @@ static char *cache_get(LRUCache *c, const char *key, size_t *len_out) {
     uint64_t h = fnv1a(key);
     pthread_mutex_lock(&c->lock);
     CacheNode *n = bucket_find(c, key, h);
+    if (n && n->expires <= deadline_now()) { cache_remove(c, n); n = NULL; }
     char *copy = NULL;
     if (n) {
         list_unlink(c, n);            // move to front = most recently used
@@ -120,9 +156,14 @@ static void cache_count_miss(LRUCache *c) {
 }
 
 static void cache_put(LRUCache *c, const char *key, const char *resp, size_t len) {
+    size_t key_bytes = strlen(key) + 1;
+    if (len > SIZE_MAX - sizeof(CacheNode) - key_bytes) return;
+    size_t bytes = sizeof(CacheNode) + key_bytes + len;
+    if (bytes > cache_byte_limit) return;
     uint64_t h = fnv1a(key);
     pthread_mutex_lock(&c->lock);
     CacheNode *n = bucket_find(c, key, h);
+    if (n && n->expires <= deadline_now()) { cache_remove(c, n); n = NULL; }
     if (n) {                          // already cached (two misses raced): just refresh it
         list_unlink(c, n);
         list_push_front(c, n);
@@ -136,19 +177,16 @@ static void cache_put(LRUCache *c, const char *key, const char *resp, size_t len
     if (!n->key || !n->response) { free(n->key); free(n->response); free(n); pthread_mutex_unlock(&c->lock); return; }
     memcpy(n->response, resp, len);
     n->response_len = len;
+    n->bytes = bytes;
+    n->expires = deadline_now() + cache_ttl_seconds;
     n->hash = h;
     n->bucket_next = c->buckets[h % BUCKETS];
     c->buckets[h % BUCKETS] = n;
     list_push_front(c, n);
     c->size++;
 
-    if (c->size > c->capacity) {      // evict the least recently used entry
-        CacheNode *old = c->tail;
-        list_unlink(c, old);
-        bucket_remove(c, old);
-        free(old->key); free(old->response); free(old);
-        c->size--;
-    }
+    c->bytes += bytes;
+    while (c->size > c->capacity || c->bytes > cache_byte_limit) cache_remove(c, c->tail);
     pthread_mutex_unlock(&c->lock);
 }
 
@@ -163,12 +201,37 @@ static int write_all(int fd, const char *buf, size_t len) {
 }
 
 static void send_error(int fd, const char *status, const char *msg) {
+    log_status = atoi(status);
+    if (!strncmp(status, "413", 3)) linger_needed = 1;
     char out[512];
     int body_len = snprintf(NULL, 0, "{\"error\": \"%s\"}", msg);
     snprintf(out, sizeof(out),
         "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n{\"error\": \"%s\"}",
         status, body_len, msg);
     write_all(fd, out, strlen(out));
+}
+
+static int valid_headers(const char *message, const char *end) {
+    const char *line = strstr(message, "\r\n");
+    if (!line || line > end) return 0;
+    for (const char *p = message; p < line; p++) {
+        if ((unsigned char)*p < 32 || *p == 127) return 0;
+    }
+    while (line < end) {
+        line += 2;
+        const char *finish = strstr(line, "\r\n");
+        const char *colon = strchr(line, ':');
+        if (!finish || !colon || colon == line || colon >= finish) return 0;
+        for (const char *p = line; p < colon; p++) {
+            if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                  (*p >= '0' && *p <= '9') || strchr("!#$%&'*+-.^_`|~", *p))) return 0;
+        }
+        for (const char *p = colon + 1; p < finish; p++) {
+            if (((unsigned char)*p < 32 && *p != '\t') || *p == 127) return 0;
+        }
+        line = finish;
+    }
+    return line == end;
 }
 
 // Case-insensitive header lookup. Copies the value into dest. Returns 1 if found.
@@ -182,18 +245,60 @@ static int get_header(const char *headers, const char *name, char *dest, size_t 
             while (*v == ' ') v++;
             size_t i = 0;
             while (v[i] && v[i] != '\r' && i < dest_size - 1) { dest[i] = v[i]; i++; }
+            int truncated = v[i] != '\r' && v[i] != '\0';
             dest[i] = '\0';
-            return 1;
+            return truncated ? 2 : 1;
         }
         line = strstr(line, "\r\n");
     }
     return 0;
 }
 
+static int header_count(const char *headers, const char *name) {
+    const char *line = strstr(headers, "\r\n"); int count = 0; size_t n = strlen(name);
+    while (line && line[2] != '\r') {
+        line += 2;
+        if (!strncasecmp(line, name, n) && line[n] == ':') count++;
+        line = strstr(line, "\r\n");
+    }
+    return count;
+}
+
 // Does the request path equal `want`, ignoring a query string? (SDKs may add "?beta=true".)
 static int path_is(const char *path, const char *want) {
     size_t n = strlen(want);
     return strncmp(path, want, n) == 0 && (path[n] == '\0' || path[n] == '?');
+}
+
+static int has_unknown_request_header(const char *headers) {
+    static const char *allowed[] = {"Host", "Content-Length", "Content-Type", "X-Proxy-Tenant-Key",
+        "Connection", "User-Agent", "Accept", "Accept-Encoding", "Authorization", "x-api-key",
+        "anthropic-version", "anthropic-beta"};
+    const char *line = strstr(headers, "\r\n");
+    while (line && line[2] != '\r') {
+        line += 2;
+        const char *end = strstr(line, "\r\n");
+        const char *colon = memchr(line, ':', (size_t)(end - line));
+        size_t len = (size_t)(colon - line);
+        int known = 0;
+        for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+            if (strlen(allowed[i]) == len && strncasecmp(line, allowed[i], len) == 0) {
+                known = 1;
+                break;
+            }
+        }
+        if (!known) return 1;
+        line = end;
+    }
+    return 0;
+}
+
+// Log only fixed route names, never an arbitrary path or query.
+static const char *safe_log_route(const char *path) {
+    static const char *routes[] = {"/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions", "/v1/messages"};
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++)
+        if (path_is(path, routes[i])) return routes[i];
+    return "other";
 }
 
 // Only generation requests are worth caching. Everything else (model lists, pulls...) passes through.
@@ -320,23 +425,55 @@ static int response_complete(const char *resp, size_t len, int clean_close) {
     return ok;
 }
 
+// Wait for I/O using an absolute monotonic deadline.
+static double deadline_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return ts.tv_sec + ts.tv_nsec / 1000000000.0;
+}
+static int wait_io(int fd, short events, double deadline) {
+    for (;;) {
+        double left = deadline - deadline_now();
+        if (left <= 0) { errno = ETIMEDOUT; return -1; }
+        int ms = left > INT_MAX / 1000.0 ? INT_MAX : (int)(left * 1000.0) + 1;
+        struct pollfd p = {.fd = fd, .events = events};
+        int rc = poll(&p, 1, ms);
+        if (rc > 0) return 0;
+        if (rc == 0) { errno = ETIMEDOUT; return -1; }
+        if (errno != EINTR) return -1;
+    }
+}
+static ssize_t read_before(int fd, char *bytes, size_t count, double deadline) {
+    for (;;) {
+        if (wait_io(fd, POLLIN, deadline) < 0) return -1;
+        ssize_t n = recv(fd, bytes, count, MSG_DONTWAIT);
+        if (n >= 0) return n;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+    }
+}
 // ---------------- upstream connection (plain TCP, or TLS for https:// upstreams) ----------------
 typedef struct { int fd; SSL *ssl; } Conn;
 
 static int connect_tcp(void) {
     struct addrinfo hints = {0}, *res, *rp;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(upstream_host, upstream_port, &hints, &res) != 0) return -1;
     int sock = -1;
+    double deadline = deadline_now() + io_timeout_seconds;
     for (rp = res; rp; rp = rp->ai_next) {
         sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (sock < 0) continue;
-        if (connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        int flags = fcntl(sock, F_GETFL, 0);
+        if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) { close(sock); sock = -1; continue; }
+        int rc = connect(sock, rp->ai_addr, rp->ai_addrlen);
+        if (rc == 0) break;
+        if (errno == EINPROGRESS && wait_io(sock, POLLOUT, deadline) == 0) {
+            int err = 0; socklen_t len = sizeof(err);
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) break;
+        }
         close(sock); sock = -1;
     }
-    freeaddrinfo(res);
-    return sock;
+    freeaddrinfo(res); return sock;
 }
 
 static void conn_close(Conn *c) {
@@ -362,7 +499,18 @@ static int conn_open(Conn *c) {
                   (SSL_set1_host(c->ssl, upstream_host) == 1 &&
                    SSL_set_tlsext_host_name(c->ssl, upstream_host) == 1);
     ERR_clear_error();                 // SSL_get_error needs an empty error queue before I/O
-    if (!name_ok || SSL_set_fd(c->ssl, c->fd) != 1 || SSL_connect(c->ssl) != 1) {
+    int connected = 0;
+    double deadline = deadline_now() + io_timeout_seconds;
+    if (name_ok && SSL_set_fd(c->ssl, c->fd) == 1) {
+        for (;;) {
+            int rc = SSL_connect(c->ssl);
+            if (rc == 1) { connected = 1; break; }
+            int err = SSL_get_error(c->ssl, rc);
+            if ((err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) ||
+                wait_io(c->fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline) < 0) break;
+        }
+    }
+    if (!connected) {
         long v = SSL_get_verify_result(c->ssl);
         fprintf(stderr, "TLS connection to %s:%s failed: %s\n", upstream_host, upstream_port,
                 v != X509_V_OK ? X509_verify_cert_error_string(v) : "handshake error");
@@ -373,22 +521,40 @@ static int conn_open(Conn *c) {
 }
 
 static int conn_write_all(Conn *c, const char *buf, size_t len) {
-    if (!c->ssl) return write_all(c->fd, buf, len);
+    double deadline = deadline_now() + io_timeout_seconds;
     while (len > 0) {
+        if (!c->ssl) {
+            ssize_t n = write(c->fd, buf, len);
+            if (n > 0) { buf += n; len -= (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_io(c->fd, POLLOUT, deadline) == 0) continue;
+            return -1;
+        }
         int n = SSL_write(c->ssl, buf, len > 16384 ? 16384 : (int)len);
-        if (n <= 0) return -1;
-        buf += n; len -= (size_t)n;
+        if (n > 0) { buf += n; len -= (size_t)n; continue; }
+        int err = SSL_get_error(c->ssl, n);
+        if ((err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) ||
+            wait_io(c->fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline) < 0) return -1;
     }
     return 0;
 }
-
-// Returns bytes read, 0 when the upstream closed the connection cleanly, -1 on anything else
-// (including a TLS connection dropped without a proper close).
 static ssize_t conn_read(Conn *c, char *buf, size_t len) {
-    if (!c->ssl) return read(c->fd, buf, len);
-    int n = SSL_read(c->ssl, buf, (int)len);
-    if (n > 0) return n;
-    return SSL_get_error(c->ssl, n) == SSL_ERROR_ZERO_RETURN ? 0 : -1;
+    double deadline = deadline_now() + io_timeout_seconds;
+    for (;;) {
+        if (!c->ssl) {
+            ssize_t n = read(c->fd, buf, len);
+            if (n >= 0) return n;
+            if (errno == EINTR) continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && wait_io(c->fd, POLLIN, deadline) == 0) continue;
+            return -1;
+        }
+        int n = SSL_read(c->ssl, buf, (int)len);
+        if (n > 0) return n;
+        int err = SSL_get_error(c->ssl, n);
+        if (err == SSL_ERROR_ZERO_RETURN) return 0;
+        if ((err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) ||
+            wait_io(c->fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline) < 0) return -1;
+    }
 }
 
 // ---------------- identical requests in flight ("single flight") ----------------
@@ -582,10 +748,27 @@ static void send_stats(int fd) {
     write_all(fd, out, (size_t)ol);
 }
 
+static void send_json_status(int fd, const char *status, const char *json) {
+    char response[1024];
+    int n = snprintf(response, sizeof(response), "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s", status, strlen(json), json);
+    if (n > 0 && (size_t)n < sizeof(response)) write_all(fd, response, (size_t)n);
+}
+static void send_metrics(int fd) {
+    pthread_mutex_lock(&pool.lock);
+    int queued = pool.queued, active = pool.active, peak = pool.peak_queued;
+    pthread_mutex_unlock(&pool.lock);
+    char json[512];
+    snprintf(json, sizeof(json), "{\"accepted\":%llu,\"completed\":%llu,\"overloaded\":%llu,\"queued\":%d,\"active\":%d,\"peak_queued\":%d,\"reject_active\":%llu,\"reject_peak\":%llu,\"reject_evicted\":%llu}",
+        atomic_load(&accepted_count), atomic_load(&completed_count), atomic_load(&overloaded_count), queued, active, peak,
+        atomic_load(&reject_active), atomic_load(&reject_peak), atomic_load(&reject_evicted));
+    send_json_status(fd, "200 OK", json);
+}
+
 // ---------------- request handling ----------------
 // Replays a recorded upstream response, adding an X-Cache header after the status line.
 // "Connection: close" tells keep-alive clients not to reuse this socket: we close it.
 static void send_cached(int client, const char *resp, size_t len) {
+    log_status = 200; log_cache = "HIT";
     const char *eol = memchr(resp, '\n', len);
     size_t first_line = eol ? (size_t)(eol - resp) + 1 : 0;
     if (write_all(client, resp, first_line) < 0) return;
@@ -594,18 +777,24 @@ static void send_cached(int client, const char *resp, size_t len) {
 }
 
 static void handle_client(int client) {
-    // 1. Read until the end of the headers.
+    // One deadline bounds the entire incoming header and body.
+    double request_deadline = deadline_now() + io_timeout_seconds;
     char head[HEADER_MAX + 1];
     size_t got = 0;
     char *end_of_headers = NULL;
     while (got < HEADER_MAX) {
-        ssize_t n = read(client, head + got, HEADER_MAX - got);
+        ssize_t n = read_before(client, head + got, HEADER_MAX - got, request_deadline);
         if (n <= 0) break;
         got += (size_t)n;
         head[got] = '\0';
         if ((end_of_headers = strstr(head, "\r\n\r\n"))) break;
     }
     if (!end_of_headers) { send_error(client, "400 Bad Request", "Malformed request"); return; }
+    if (!valid_headers(head, end_of_headers)) { send_error(client, "400 Bad Request", "Invalid header field"); return; }
+    if (header_count(head, "Host") > 1 || header_count(head, "Content-Length") > 1 ||
+        header_count(head, "Transfer-Encoding") > 0) {
+        send_error(client, "400 Bad Request", "Invalid framing headers"); return;
+    }
     size_t header_len = (size_t)(end_of_headers - head) + 4;
 
     char method[16] = {0}, path[2048] = {0};
@@ -613,14 +802,25 @@ static void handle_client(int client) {
         send_error(client, "400 Bad Request", "Malformed request line"); return;
     }
 
+    log_probe = !strcmp(path, "/healthz") || !strcmp(path, "/readyz") || !strcmp(path, "/metrics") || !strcmp(path, "/proxy/stats");
+    if (!strcmp(method, "GET") && !strcmp(path, "/healthz")) { send_json_status(client, "200 OK", "{\"status\":\"ok\"}"); return; }
+    if (!strcmp(method, "GET") && !strcmp(path, "/metrics")) { send_metrics(client); return; }
+    if (!strcmp(method, "GET") && !strcmp(path, "/readyz")) {
+        int upstream = connect_tcp();
+        if (upstream < 0) send_json_status(client, "503 Service Unavailable", "{\"status\":\"upstream_unreachable\"}");
+        else { close(upstream); send_json_status(client, "200 OK", "{\"status\":\"ready\"}"); }
+        return;
+    }
     // The proxy's own counters, for benchmarks and monitoring. Never forwarded upstream.
     if (strcmp(method, "GET") == 0 && path_is(path, "/proxy/stats")) { send_stats(client); return; }
 
     // 2. Read the whole body using Content-Length (the old version did a single 8 KB read).
     char cl[32] = "0";
     get_header(head, "Content-Length", cl, sizeof(cl));
-    long body_len = strtol(cl, NULL, 10);
-    if (body_len < 0 || body_len > BODY_MAX) { send_error(client, "413 Payload Too Large", "Request body too large"); return; }
+    char *length_end; errno = 0;
+    long body_len = strtol(cl, &length_end, 10);
+    if (errno || length_end == cl || *length_end || body_len < 0) { send_error(client, "400 Bad Request", "Invalid content length"); return; }
+    if (body_len > BODY_MAX) { send_error(client, "413 Payload Too Large", "Request body too large"); return; }
 
     char *body = malloc((size_t)body_len + 1);
     if (!body) { send_error(client, "500 Internal Server Error", "Out of memory"); return; }
@@ -628,7 +828,7 @@ static void handle_client(int client) {
     if (have > (size_t)body_len) have = (size_t)body_len;
     memcpy(body, head + header_len, have);
     while (have < (size_t)body_len) {
-        ssize_t n = read(client, body + have, (size_t)body_len - have);
+        ssize_t n = read_before(client, body + have, (size_t)body_len - have, request_deadline);
         if (n <= 0) break;
         have += (size_t)n;
     }
@@ -643,17 +843,37 @@ static void handle_client(int client) {
     int has_aver  = get_header(head, "anthropic-version", aver, sizeof(aver));
     int has_abeta = get_header(head, "anthropic-beta", abeta, sizeof(abeta));
 
+    char tenant[65] = "";
+    int has_tenant = get_header(head, "X-Proxy-Tenant-Key", tenant, sizeof(tenant));
+    if (has_auth == 2 || has_key == 2 || has_aver == 2 || has_abeta == 2 || has_tenant == 2 ||
+        header_count(head, "Authorization") > 1 || header_count(head, "x-api-key") > 1 ||
+        header_count(head, "X-Proxy-Tenant-Key") > 1) {
+        free(body); send_error(client, "400 Bad Request", "Invalid credential headers"); return;
+    }
+    int tenant_index = -1;
+    if (has_tenant && strlen(tenant) == 64) {
+        for (int i = 0; i < tenant_count; i++) {
+            if (CRYPTO_memcmp(tenant_keys[i], tenant, 64) == 0) tenant_index = i;
+        }
+    }
+    if (has_tenant && tenant_index < 0) {
+        free(body); send_error(client, "401 Unauthorized", "Invalid tenant credential"); return;
+    }
     // 3. Cache lookup. The key is the path, a hash of the caller's credentials, the API version
     //    headers and the exact body. So the model, prompt, messages and options all have to
     //    match, and two different API keys never share an entry.
-    int cacheable = is_cacheable(method, path);
+    int cacheable = is_cacheable(method, path) && !has_unknown_request_header(head) && (!tenant_count || tenant_index >= 0);
+    if (strict_trust || configured_trusted_local >= 0) {
+        int trusted_namespace = tenant_index >= 0 || (!tenant_count && configured_trusted_local == 1);
+        cacheable = cacheable && trusted_namespace && !has_auth && !has_key;
+    }
     char *key = NULL;
     if (cacheable) {
         char cred[65];
         credential_hash(api_key, auth, cred);
-        size_t key_cap = strlen(path) + strlen(cred) + strlen(aver) + strlen(abeta) + (size_t)body_len + 5;
+        size_t key_cap = strlen(path) + strlen(cred) + strlen(aver) + strlen(abeta) + (size_t)body_len + 32;
         key = malloc(key_cap);
-        if (key && cred[0]) snprintf(key, key_cap, "%s\n%s\n%s\n%s\n%s", path, cred, aver, abeta, body);
+        if (key && cred[0]) snprintf(key, key_cap, "%d\n%s\n%s\n%s\n%s\n%s", tenant_index, path, cred, aver, abeta, body);
         else { free(key); key = NULL; cacheable = 0; }
     }
 
@@ -666,7 +886,7 @@ static void handle_client(int client) {
         char *cached = cache_get(&cache, key, &cached_len);
         if (cached) {
             send_cached(client, cached, cached_len);
-            printf("[HIT ] %s %s\n", method, path);
+            printf("[HIT ] %s %s\n", method, safe_log_route(path));
             free(cached); free(key); free(body);
             return;
         }
@@ -674,7 +894,8 @@ static void handle_client(int client) {
         // of sending (and paying for) the same request again.
         int role = coalesce ? flight_join(client, key, &flight) : FLIGHT_SOLO;
         if (role == FLIGHT_SERVED || role == FLIGHT_GONE) {
-            if (role == FLIGHT_SERVED) printf("[HIT ] %s %s (shared with an identical request)\n", method, path);
+            if (role == FLIGHT_SERVED) { log_status = 200; log_cache = "HIT"; }
+            if (role == FLIGHT_SERVED) printf("[HIT ] %s %s (shared with an identical request)\n", method, safe_log_route(path));
             free(key); free(body);
             return;
         }
@@ -714,9 +935,33 @@ static void handle_client(int client) {
     // 5. Stream the response to the client as it arrives (so streaming still feels live)
     //    while also recording it, so it can be cached once it's complete.
     int recording = cacheable, header_injected = 0, client_left = 0, stopped_early = 0;
-    char chunk[16384];
-    ssize_t n;
-    while ((n = conn_read(&up, chunk, sizeof(chunk))) > 0) {
+    char chunk[HEADER_MAX + 1];
+    ssize_t n = 0;
+    size_t buffered = 0;
+    char *response_end = NULL;
+    while (buffered < HEADER_MAX) {
+        n = conn_read(&up, chunk + buffered, HEADER_MAX - buffered);
+        if (n <= 0) break;
+        buffered += (size_t)n;
+        chunk[buffered] = '\0';
+        if ((response_end = strstr(chunk, "\r\n\r\n"))) break;
+    }
+    int upstream_status = 0, status_end = 0;
+    if (!response_end || !valid_headers(chunk, response_end) ||
+        sscanf(chunk, "HTTP/1.%*1[01] %3d%n", &upstream_status, &status_end) != 1 ||
+        status_end != 12 || upstream_status < 200 || upstream_status > 599) {
+        conn_close(&up); send_error(client, "502 Bad Gateway", "Invalid upstream response"); goto done;
+    }
+    log_status = upstream_status; log_cache = cacheable ? "MISS" : "BYPASS";
+    char transfer[64];
+    char response_length_header[64];
+    if ((strict_trust || configured_trusted_local >= 0) &&
+        (get_header(chunk, "Transfer-Encoding", transfer, sizeof(transfer)) ||
+         !get_header(chunk, "Content-Length", response_length_header, sizeof(response_length_header)))) {
+        cacheable = 0; recording = 0; log_cache = "BYPASS";
+    }
+    n = (ssize_t)buffered;
+    do {
         if (recording) {
             if (rec_len + (size_t)n > RESPONSE_MAX) { recording = 0; free(record); record = NULL; }
             else {
@@ -745,7 +990,7 @@ static void handle_client(int client) {
         // Our client is gone. Normally that ends the upstream call. But if identical requests
         // are waiting on this one, keep reading (and recording) so they still get their answer.
         if (client_left && !(flight && flight_has_followers(flight))) { stopped_early = 1; break; }
-    }
+    } while ((n = conn_read(&up, chunk, HEADER_MAX)) > 0);
     int clean_close = (n == 0);       // otherwise only framing can prove the response is whole
     conn_close(&up);
     if (!header_injected && !client_left) {   // upstream accepted the connection but sent nothing back
@@ -760,9 +1005,9 @@ static void handle_client(int client) {
         strncmp(record + 9, "200", 3) == 0 && response_complete(record, rec_len, clean_close)) {
         cache_put(&cache, key, record, rec_len);
         cached_ok = 1;
-        printf("[MISS] %s %s (cached %zu bytes)\n", method, path, rec_len);
+        printf("[MISS] %s %s (cached %zu bytes)\n", method, safe_log_route(path), rec_len);
     } else {
-        printf("[PASS] %s %s\n", method, path);
+        printf("[PASS] %s %s\n", method, safe_log_route(path));
     }
 
 done:
@@ -778,16 +1023,166 @@ done:
     free(key); free(body);
 }
 
+static void linger_close(int fd) {
+    shutdown(fd, SHUT_WR);
+    double deadline = deadline_now() + 1.0;
+    size_t drained = 0;
+    char bytes[16384];
+    while (drained < 2 * (size_t)BODY_MAX) {
+        ssize_t n = read_before(fd, bytes, sizeof(bytes), deadline);
+        if (n <= 0) break;
+        drained += (size_t)n;
+    }
+    close(fd);
+}
+
 static void *client_thread(void *arg) {
-    int client = *(int *)arg;
-    free(arg);
-    handle_client(client);
-    close(client);
-    return NULL;
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&pool.lock);
+        while (!pool.queued && !pool.closing) pthread_cond_wait(&pool.ready, &pool.lock);
+        if (!pool.queued) { pthread_mutex_unlock(&pool.lock); return NULL; }
+        int client = pool.sockets[pool.first];
+        pool.first = (pool.first + 1) % queue_capacity; pool.queued--; pool.active++;
+        pthread_mutex_unlock(&pool.lock);
+        linger_needed = 0; log_status = 0; log_probe = 1; log_cache = "NONE"; handle_client(client);
+        if (log_requests && !log_probe && log_status) fprintf(stderr, "{\"event\":\"request\",\"status\":%d,\"cache\":\"%s\"}\n", log_status, log_cache);
+        if (linger_needed) linger_close(client); else close(client);
+        completed_count++;
+        pthread_mutex_lock(&pool.lock); pool.active--; pthread_mutex_unlock(&pool.lock);
+    }
+}
+
+enum { MAX_REJECTS = 512, REJECT_MAX_BYTES = 65536 };
+static const char reject_response[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+typedef struct { int fd, eof; size_t sent, drained; double deadline; } Rejection;
+static Rejection rejects[MAX_REJECTS];
+
+static void reject_close(Rejection *r) {
+    // Empty the receive buffer first: close() with unread input sends a reset.
+    char bytes[4096];
+    while (r->drained < REJECT_MAX_BYTES) {
+        ssize_t n = recv(r->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+        if (n <= 0) break;
+        r->drained += (size_t)n;
+    }
+    close(r->fd);
+    r->fd = -1;
+    reject_active--;
+}
+
+static void reject_send(Rejection *r) {
+    size_t total = sizeof(reject_response) - 1;
+    ssize_t n = send(r->fd, reject_response + r->sent, total - r->sent, MSG_DONTWAIT);
+    if (n > 0) {
+        r->sent += (size_t)n;
+        if (r->sent == total) shutdown(r->fd, SHUT_WR);
+    } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        r->eof = 1;
+        r->sent = total;   // peer is gone; nothing left to deliver
+    }
+}
+
+static void reject_enqueue(int client) {
+    Rejection *slot = NULL;
+    for (int i = 0; i < MAX_REJECTS; i++) {
+        if (rejects[i].fd < 0) { slot = &rejects[i]; break; }
+        if (!slot || rejects[i].deadline < slot->deadline) slot = &rejects[i];
+    }
+    if (slot->fd >= 0) {   // full: the oldest has had the longest chance to finish
+        reject_close(slot);
+        reject_evicted++;
+    }
+    *slot = (Rejection){.fd = client, .deadline = deadline_now() + reject_linger_ms / 1000.0};
+    unsigned long long count = ++reject_active;
+    if (count > atomic_load(&reject_peak)) atomic_store(&reject_peak, count);
+    reject_send(slot);
+}
+
+static void reject_advance(Rejection *r, short events, double now) {
+    int close_it = now >= r->deadline || (events & (POLLERR | POLLNVAL));
+    size_t total = sizeof(reject_response) - 1;
+    if (!close_it && r->sent < total && (events & POLLOUT)) reject_send(r);
+    if (!close_it && !r->eof && (events & (POLLIN | POLLHUP))) {
+        char bytes[4096];
+        ssize_t n = recv(r->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+        if (n > 0) { r->drained += (size_t)n; if (r->drained >= REJECT_MAX_BYTES) close_it = 1; }
+        else if (n == 0) r->eof = 1;
+        else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) close_it = 1;
+    }
+    if (close_it || (r->eof && r->sent == total)) reject_close(r);
+}
+
+// Wait up to timeout_ms for the listener or a rejected socket. Only live
+// descriptors are passed to poll(), which fails if the count exceeds RLIMIT_NOFILE.
+static int service_sockets(int server_fd, int timeout_ms, int *incoming) {
+    struct pollfd polls[MAX_REJECTS + 1];
+    Rejection *slots[MAX_REJECTS + 1];
+    nfds_t count = 0;
+    if (server_fd >= 0) polls[count++] = (struct pollfd){.fd = server_fd, .events = POLLIN};
+    nfds_t first = count;
+    for (int i = 0; i < MAX_REJECTS; i++) {
+        if (rejects[i].fd < 0) continue;
+        slots[count] = &rejects[i];
+        polls[count++] = (struct pollfd){.fd = rejects[i].fd,
+            .events = (rejects[i].eof ? 0 : POLLIN) | (rejects[i].sent < sizeof(reject_response) - 1 ? POLLOUT : 0)};
+    }
+    int ready = poll(polls, count, timeout_ms);
+    if (ready < 0) return errno == EINTR ? 0 : -1;
+    double now = deadline_now();
+    for (nfds_t i = first; i < count; i++) reject_advance(slots[i], polls[i].revents, now);
+    *incoming = first && (polls[0].revents & POLLIN);
+    return 0;
+}
+
+static int bounded_setting(const char *name, int fallback, int maximum) {
+    const char *value = getenv(name); if (!value) return fallback;
+    char *end; errno = 0; long n = strtol(value, &end, 10);
+    if (errno || !*value || *end || n < 1 || n > maximum) {
+        fprintf(stderr, "invalid setting: %s\n", name); exit(2);
+    }
+    return (int)n;
 }
 
 static void load_config(void) {
     const char *v;
+    cache_ttl_seconds = bounded_setting("CACHE_TTL_SECONDS", cache_ttl_seconds, 86400 * 365);
+    if ((v = getenv("CACHE_MAX_BYTES"))) {
+        char *end; errno = 0; unsigned long long n = strtoull(v, &end, 10);
+        if (errno || !*v || *v == '-' || *end || n > SIZE_MAX) { fprintf(stderr, "invalid CACHE_MAX_BYTES\n"); exit(2); }
+        cache_byte_limit = (size_t)n;
+    }
+    worker_count = bounded_setting("PROXY_WORKERS", worker_count, MAX_WORKERS);
+    queue_capacity = bounded_setting("PROXY_QUEUE", queue_capacity, MAX_QUEUE);
+    shutdown_timeout_seconds = bounded_setting("SHUTDOWN_TIMEOUT_SECONDS", shutdown_timeout_seconds, 3600);
+    reject_linger_ms = bounded_setting("REJECT_LINGER_MS", reject_linger_ms, 10000);
+    if ((v = getenv("IO_TIMEOUT_SECONDS"))) {
+        char *end; long n = strtol(v, &end, 10);
+        if (*v == '\0' || *end || n < 1 || n > 3600) { fprintf(stderr, "invalid IO_TIMEOUT_SECONDS\n"); exit(2); }
+        io_timeout_seconds = (int)n;
+    }
+    log_requests = (v = getenv("LOG_REQUESTS")) && !strcmp(v, "1");
+    strict_trust = (v = getenv("CACHE_STRICT_TRUST")) && !strcmp(v, "1");
+    if ((v = getenv("CACHE_TRUSTED_LOCAL"))) {
+        if (strcmp(v, "0") && strcmp(v, "1")) { fprintf(stderr, "invalid CACHE_TRUSTED_LOCAL\n"); exit(2); }
+        configured_trusted_local = !strcmp(v, "1");
+    }
+    if ((v = getenv("PROXY_TENANT_KEYS")) && *v) {
+        const char *start = v;
+        while (*start) {
+            const char *end = strchr(start, ','); size_t len = end ? (size_t)(end - start) : strlen(start);
+            if (tenant_count == 32 || len != 64 || strspn(start, "0123456789abcdefABCDEF") < 64) {
+                fprintf(stderr, "invalid tenant key configuration\n"); exit(2);
+            }
+            for (int i = 0; i < tenant_count; i++) if (!memcmp(tenant_keys[i], start, 64)) {
+                fprintf(stderr, "duplicate tenant key configuration\n"); exit(2);
+            }
+            memcpy(tenant_keys[tenant_count++], start, 64);
+            if (!end) break;
+            start = end + 1;
+            if (!*start) { fprintf(stderr, "invalid tenant key configuration\n"); exit(2); }
+        }
+    }
     if ((v = getenv("PROXY_PORT"))) proxy_port = atoi(v);
     if ((v = getenv("PROXY_BIND")) && *v) snprintf(bind_addr, sizeof(bind_addr), "%s", v);
     if ((v = getenv("CACHE_CAPACITY")) && atoi(v) > 0) cache_capacity = atoi(v);
@@ -857,14 +1252,45 @@ int main(void) {
     printf("LLM caching proxy on :%d -> upstream %s%s:%s (cache capacity %d)\n",
            proxy_port, upstream_tls ? "https://" : "", upstream_host, upstream_port, cache_capacity);
 
-    while (1) {
+    struct sigaction sa = {.sa_handler = request_stop};
+    sigemptyset(&sa.sa_mask); sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
+    sigset_t blocked; sigemptyset(&blocked); sigaddset(&blocked, SIGINT); sigaddset(&blocked, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+    pthread_t workers[MAX_WORKERS]; int started = 0;
+    while (started < worker_count && !pthread_create(&workers[started], NULL, client_thread, NULL)) started++;
+    pthread_sigmask(SIG_UNBLOCK, &blocked, NULL);
+    for (int i = 0; i < MAX_REJECTS; i++) rejects[i].fd = -1;
+    if (started != worker_count) stop_requested = 1;
+    while (!stop_requested) {
+        int incoming = 0;
+        if (service_sockets(server_fd, atomic_load(&reject_active) ? 10 : 200, &incoming) < 0) break;
+        if (!incoming || stop_requested) continue;
         int client = accept(server_fd, NULL, NULL);
-        if (client < 0) continue;
-        int *arg = malloc(sizeof(int));
-        if (!arg) { close(client); continue; }
-        *arg = client;
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, client_thread, arg) != 0) { close(client); free(arg); continue; }
-        pthread_detach(tid);   // thread cleans itself up when done
+        if (client < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED || errno == EPROTO) continue;
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                struct timespec pause = {.tv_nsec = 20000000}; nanosleep(&pause, NULL); continue;
+            }
+            break;
+        }
+        accepted_count++;
+        struct timeval tv = {.tv_sec = io_timeout_seconds};
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        pthread_mutex_lock(&pool.lock);
+        if (pool.queued == queue_capacity) {
+            pthread_mutex_unlock(&pool.lock); overloaded_count++; reject_enqueue(client);
+        } else {
+            pool.sockets[(pool.first + pool.queued) % queue_capacity] = client;
+            pool.queued++; if (pool.queued > pool.peak_queued) pool.peak_queued = pool.queued; pthread_cond_signal(&pool.ready); pthread_mutex_unlock(&pool.lock);
+        }
     }
+    close(server_fd);
+    struct sigaction expire = {.sa_handler = shutdown_expired};
+    sigemptyset(&expire.sa_mask); sigaction(SIGALRM, &expire, NULL); alarm((unsigned)shutdown_timeout_seconds);
+    pthread_mutex_lock(&pool.lock); pool.closing = 1; pthread_cond_broadcast(&pool.ready); pthread_mutex_unlock(&pool.lock);
+    while (atomic_load(&reject_active)) { int ignored = 0; if (service_sockets(-1, 10, &ignored) < 0) break; }
+    for (int i = 0; i < started; i++) pthread_join(workers[i], NULL);
+    alarm(0); if (log_requests) fprintf(stderr, "{\"event\":\"shutdown_complete\"}\n");
+    return started == worker_count ? 0 : 1;
 }

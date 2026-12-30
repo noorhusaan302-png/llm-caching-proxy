@@ -146,10 +146,12 @@ class ClaudeApiTests(unittest.TestCase):
     def test_api_key_never_appears_in_the_log(self):
         send("log check", headers=KEY_A)
         send("log check", headers={"Authorization": "Bearer secret-token-xyz", "anthropic-version": "2023-06-01"})
+        request('/unknown?token=private-query-token', method='GET', port=PORT)
         log = read_file(self.log)
         self.assertIn("/v1/messages", log)             # the request was logged...
         self.assertNotIn("sk-ant-test", log)           # ...without the credentials
         self.assertNotIn("secret-token-xyz", log)
+        self.assertNotIn("private-query-token", log)
 
 @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command to make a test certificate")
 class TlsUpstreamTests(unittest.TestCase):
@@ -200,6 +202,28 @@ class TlsUpstreamTests(unittest.TestCase):
         self.assertTrue(all(c == "MISS" for _, c, _ in first))
         self.assertTrue(all(c == "HIT" for _, c, _ in again))
         self.assertEqual([t for _, _, t in first], [t for _, _, t in again])
+
+    def test_tenant_and_credential_isolation_over_tls(self):
+        a, b = "a" * 64, "b" * 64
+        self.proxy(8096, f"https://localhost:{self.TLS_PORT}", UPSTREAM_CA_FILE=self.cert,
+                   PROXY_TENANT_KEYS=','.join((a, b)))
+        def call(tenant, key):
+            return send("tls tenant isolation", port=8096,
+                        headers={**KEY_A, "x-api-key": key, "X-Proxy-Tenant-Key": tenant})
+        bodies = {}
+        for tenant, key in ((a, "first"), (b, "first"), (a, "second")):
+            first = call(tenant, key)
+            again = call(tenant, key)
+            self.assertEqual((first[1], again[1]), ("MISS", "HIT"))
+            self.assertEqual(first[2], again[2])
+            bodies[(tenant, key)] = first[2]
+        self.assertEqual(len(set(bodies.values())), 3)
+        with cf.ThreadPoolExecutor(12) as pool:
+            rows = list(pool.map(lambda i: call(a if i % 2 else b, "first"), range(12)))
+        self.assertTrue(all(status.startswith("HTTP/1.1 200") and cache == "HIT"
+                            for status, cache, _ in rows))
+        self.assertTrue(all(row[2] == bodies[(a if i % 2 else b, "first")]
+                            for i, row in enumerate(rows)))
 
     def test_untrusted_cert_is_rejected(self):
         log = self.proxy(8093, f"https://localhost:{self.TLS_PORT}")   # no UPSTREAM_CA_FILE
