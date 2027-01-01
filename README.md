@@ -63,7 +63,7 @@ curl -i http://127.0.0.1:8080/api/generate \
 
 Repeat the request to see `X-Cache: HIT`. The key covers the tenant, endpoint
 and exact request body. Authorization, Cookie, x-api-key, request
-Cache-Control and unrecognized headers cause a bypass. For shared use, set
+Cache-Control, and unrecognized headers cause a bypass. For shared use, set
 `PROXY_TENANT_KEYS` as described in [SECURITY.md](SECURITY.md).
 
 ## Recent local measurements and limitations
