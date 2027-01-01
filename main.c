@@ -280,8 +280,10 @@ static int has_unknown_request_header(const char *headers) {
         const char *end = strstr(line, "\r\n");
         const char *colon = memchr(line, ':', (size_t)(end - line));
         size_t len = (size_t)(colon - line);
-        int known = 0;
-        for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        // The Anthropic and OpenAI SDKs send X-Stainless-* (client language and version, retry count).
+        // It describes the client, not the request, and is not forwarded upstream.
+        int known = len > 12 && strncasecmp(line, "x-stainless-", 12) == 0;
+        for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]) && !known; i++) {
             if (strlen(allowed[i]) == len && strncasecmp(line, allowed[i], len) == 0) {
                 known = 1;
                 break;
