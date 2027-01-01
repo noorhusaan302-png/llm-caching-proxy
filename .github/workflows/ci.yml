@@ -16,9 +16,8 @@ jobs:
         run: gcc -O2 -Wall -Wextra -pthread -o proxy main.c -lssl -lcrypto
       - name: Run tests
         run: |
-          python3 tests/test_proxy.py
-          python3 tests/test_claude.py
-          python3 tests/test_coalesce.py
+          python3 -m unittest discover -s tests
+          python3 -m unittest discover -s hardening_tests
 
   docker:
     runs-on: ubuntu-latest
