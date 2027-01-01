@@ -60,6 +60,13 @@ class ClaudeApiTests(unittest.TestCase):
             _, _, h, _ = request("/v1/messages", message("close check"), port=PORT, headers=KEY_A)
             self.assertEqual(h["connection"], "close")
 
+    def test_sdk_client_headers_do_not_bypass_the_cache(self):
+        headers = {**KEY_A, "X-Stainless-Lang": "python", "X-Stainless-Retry-Count": "0"}
+        _, c1, t1 = send("sdk headers", headers=headers)
+        _, c2, t2 = send("sdk headers", headers={**headers, "X-Stainless-Retry-Count": "1"})
+        self.assertEqual((c1, c2), ("MISS", "HIT"))
+        self.assertEqual(t1, t2)
+
     def test_claude_headers_are_forwarded(self):
         headers = {**KEY_A, "anthropic-beta": "some-beta-2025-01-01"}
         status, _, _ = send("header check", headers=headers)
