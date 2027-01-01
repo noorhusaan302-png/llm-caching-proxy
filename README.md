@@ -4,7 +4,7 @@ A bounded-worker C reverse proxy for local and HTTPS model servers. It caches el
 
 ## Build and run
 
-On Linux, install a C compiler, pthreads and OpenSSL development headers, then run:
+On Linux, install a C compiler, pthreads, and OpenSSL development headers, then run:
 
 ```sh
 cc -Wall -Wextra -Werror -O2 -pthread -o proxy main.c -lssl -lcrypto && ./proxy
